@@ -172,6 +172,7 @@ class MainActivity : EdgeSwipeBackActivity() {
     /** 搜索结果「只看可用源」：隐藏上次检测明确失败的采集站 */
     private var onlyHealthySource = false
     private var homeHistoryFirst: View? = null
+    private var homeHasHistory = false
     private var homeGrid: GridView? = null
     /** 首页整页的滚动容器与滚动位置（头部 + 网格一起滚） */
     private var homeScroll: ScrollView? = null
@@ -265,14 +266,26 @@ class MainActivity : EdgeSwipeBackActivity() {
     // 聚焦 = 亮蓝填充 + 深色文字 + 4dp 亮色描边 + 轻微放大。
     private val cinemaTheme: Boolean get() = isTvDevice && currentScreen !in listOf("children", "children_more", "children_empty", "children_locked") &&
         !(childrenSearchOrigin != null && currentScreen in listOf("results", "detail"))
-    private val ACCENT get() = if (cinemaTheme) 0xFF7DD8BD.toInt() else 0xFF0F766E.toInt()
-    private val BRIGHT get() = if (cinemaTheme) 0xFF9DE5D0.toInt() else 0xFF0F766E.toInt()
-    private val INK get() = if (cinemaTheme) 0xFFF4F0E5.toInt() else 0xFF173B35.toInt()
+    private val adultTvHomeTheme: Boolean get() = isTvDevice && currentScreen == "recommend"
+    private val tvChildrenTheme: Boolean get() = isTvDevice && currentScreen in listOf("children", "children_more")
+    private fun childAccent(section: Int) = when (section) {
+        0 -> 0xFFF5D18B.toInt()
+        1 -> 0xFF9BE4C5.toInt()
+        else -> 0xFFA7C9F7.toInt()
+    }
+    private fun childSectionSurface(section: Int) = when (section) {
+        0 -> 0xFF233F43.toInt()
+        1 -> 0xFF1D4147.toInt()
+        else -> 0xFF253B50.toInt()
+    }
+    private val ACCENT get() = if (tvChildrenTheme) 0xFF9BE4C5.toInt() else if (cinemaTheme) 0xFF7DD8BD.toInt() else 0xFF0F766E.toInt()
+    private val BRIGHT get() = if (tvChildrenTheme) 0xFFE9D89F.toInt() else if (cinemaTheme) 0xFF9DE5D0.toInt() else 0xFF0F766E.toInt()
+    private val INK get() = if (tvChildrenTheme) 0xFFF5F4E8.toInt() else if (cinemaTheme) 0xFFF4F0E5.toInt() else 0xFF173B35.toInt()
     private val TEXT_COLOR get() = INK
-    private val PANEL get() = if (cinemaTheme) 0xFF1C3831.toInt() else 0xFFFFFFFF.toInt()
-    private val BRIGHTER_TEXT get() = if (cinemaTheme) 0xFFB2C5B9.toInt() else 0xFF617A70.toInt()
-    private val SOFT get() = if (cinemaTheme) 0xFF263F36.toInt() else 0xFFF5F7F1.toInt()
-    private val BORDER get() = if (cinemaTheme) 0xFF3B5B4D.toInt() else 0xFFDFE8E2.toInt()
+    private val PANEL get() = if (adultTvHomeTheme) 0xFF283633.toInt() else if (tvChildrenTheme) 0xFF294650.toInt() else if (cinemaTheme) 0xFF1C3831.toInt() else 0xFFFFFFFF.toInt()
+    private val BRIGHTER_TEXT get() = if (tvChildrenTheme) 0xFFC2D5D7.toInt() else if (cinemaTheme) 0xFFB2C5B9.toInt() else 0xFF617A70.toInt()
+    private val SOFT get() = if (adultTvHomeTheme) 0xFF202D2B.toInt() else if (tvChildrenTheme) 0xFF203A44.toInt() else if (cinemaTheme) 0xFF263F36.toInt() else 0xFFF5F7F1.toInt()
+    private val BORDER get() = if (adultTvHomeTheme) 0xFF40534D.toInt() else if (tvChildrenTheme) 0xFF41616E.toInt() else if (cinemaTheme) 0xFF3B5B4D.toInt() else 0xFFDFE8E2.toInt()
 
     /**
      * 给任意可聚焦控件装上焦点视觉。
@@ -885,7 +898,14 @@ class MainActivity : EdgeSwipeBackActivity() {
         if (currentScreen != "home") hotSearchJob?.cancel()
         root.removeAllViews()
         // Share the restrained warm-white/sage background across phone and TV pages.
-        root.background = if (cinemaTheme) CinemaBackgroundDrawable() else SoftBackgroundDrawable()
+        root.background = when {
+            tvChildrenTheme -> GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xFF102D3A.toInt(), 0xFF183D4B.toInt(), 0xFF122735.toInt()))
+            adultTvHomeTheme -> GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xFF151F1E.toInt(), 0xFF172422.toInt(), 0xFF1B2825.toInt()))
+            cinemaTheme -> CinemaBackgroundDrawable()
+            else -> SoftBackgroundDrawable()
+        }
         root.addView(view, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         // 加载胶囊挂在 root 上，removeAllViews 会把它一起摘掉，这里重新挂回最上层
@@ -5855,7 +5875,7 @@ class MainActivity : EdgeSwipeBackActivity() {
                 verticalSpacing = dp(12)
                 if (isTvDevice) {
                     setDrawSelectorOnTop(true)
-                    setSelector(Color.TRANSPARENT)
+                    setSelector(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)) // Drawable overload; 0 is not a resource ID.
                     setOnFocusChangeListener { view, focused ->
                         val target = view as GridView
                         target.setSelector(if (focused) GradientDrawable().apply {
@@ -6361,16 +6381,19 @@ class MainActivity : EdgeSwipeBackActivity() {
     /** Recent items on the recommendation page. */
     private fun addContinueWatchingB(col: LinearLayout) {
         val recent = prefs.history()
+        homeHasHistory = recent.isNotEmpty()
         if (recent.isEmpty()) return
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(if (isTvDevice) 10 else 14), 0, dp(6))
+            setPadding(0, dp(if (isTvDevice) 4 else 14), 0, dp(if (isTvDevice) 3 else 6))
         }
-        head.addView(titleText("最近观看", if (isTvDevice) 23f else 21f).apply {
+        head.addView(titleText("最近观看", if (isTvDevice) 22f else 21f).apply {
             setTypeface(null, Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        head.addView(button("全部历史") { showHistoryCards() })
+        head.addView(button("全部历史") { showHistoryCards() }.apply {
+            if (isTvDevice) compactTvHomeButton(this)
+        })
         col.addView(head)
         if (!isTvDevice) {
             addMobileRecentPosters(col, recent)
@@ -6384,10 +6407,10 @@ class MainActivity : EdgeSwipeBackActivity() {
         val scroll = hScroll(row).apply { isFillViewport = false }
         val visibleCards = if (resources.configuration.screenWidthDp < 760) 2 else 3
         val cardWidth = ((resources.displayMetrics.widthPixels - dp(tvHomeLayout().sideDp * 2) - dp(12 * (visibleCards - 1))) / visibleCards).coerceAtLeast(dp(180))
-        val coverWidth = (cardWidth * 0.29f).toInt().coerceIn(dp(66), dp(84))
+        val coverWidth = (cardWidth * 0.24f).toInt().coerceIn(dp(54), dp(68))
         val coverHeight = coverWidth * 3 / 2
-        val contentHeight = maxOf(coverHeight, dp((99 * resources.configuration.fontScale.coerceAtLeast(1f)).toInt()))
-        val height = contentHeight + dp(16)
+        val contentHeight = maxOf(coverHeight, dp((78 * resources.configuration.fontScale.coerceAtLeast(1f)).toInt()))
+        val height = contentHeight + dp(12)
         recent.forEachIndexed { index, h ->
             val complete = h.durationMs > 0L && h.positionMs >= h.durationMs
             val episode = Regex("第\\s*(\\d+)").find(h.title)?.groupValues?.getOrNull(1)?.let { "第 $it 集" }
@@ -6410,21 +6433,21 @@ class MainActivity : EdgeSwipeBackActivity() {
                         else -> false
                     }
                 }
-                setPadding(dp(9), dp(8), dp(10), dp(8))
+                setPadding(dp(8), dp(6), dp(9), dp(6))
                 background = android.graphics.drawable.StateListDrawable().apply {
                     fun surface(color: Int, focus: Boolean = false) = GradientDrawable().apply {
                         setColor(color)
                         cornerRadius = dp(14).toFloat()
-                        setStroke(dp(if (focus) 3 else 1), if (focus) BRIGHT else if (cinemaTheme) 0x38B6E9D9 else 0xFFD2E5DE.toInt())
+                        setStroke(dp(if (focus) 3 else 1), if (focus) BRIGHT else 0xFF40534D.toInt())
                     }
-                    addState(intArrayOf(android.R.attr.state_pressed), surface(if (cinemaTheme) 0xFF27493E.toInt() else 0xFFE2EDE5.toInt(), true))
-                    addState(intArrayOf(android.R.attr.state_focused), surface(if (cinemaTheme) 0xFF27493E.toInt() else 0xFFE2EDE5.toInt(), true))
-                    addState(intArrayOf(), surface(if (cinemaTheme) 0x24B6E9D9 else 0x66FFFFFF))
+                    addState(intArrayOf(android.R.attr.state_pressed), surface(0xFF30433E.toInt(), true))
+                    addState(intArrayOf(android.R.attr.state_focused), surface(0xFF30433E.toInt(), true))
+                    addState(intArrayOf(), surface(0xFF253430.toInt()))
                 }
             }
             val poster = FrameLayout(this).apply {
                 background = GradientDrawable().apply {
-                    setColor(0xFFD7E9DF.toInt()); cornerRadius = dp(10).toFloat()
+                    setColor(0xFF354B43.toInt()); cornerRadius = dp(10).toFloat()
                 }
                 clipToOutline = true
             }
@@ -6462,7 +6485,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             detail.addView(TextView(this).apply {
                 text = historyTitle(h)
                 setTextColor(INK)
-                setTextSize(18f)
+                setTextSize(17f)
                 setTypeface(null, Typeface.BOLD)
                 maxLines = 2
                 includeFontPadding = false
@@ -6470,20 +6493,21 @@ class MainActivity : EdgeSwipeBackActivity() {
             }, LinearLayout.LayoutParams(-1, -2))
             detail.addView(TextView(this).apply {
                 text = status
-                setTextColor(if (complete) ACCENT else BRIGHTER_TEXT)
-                setTextSize(14f)
+                setTextColor(if (complete) ACCENT else 0xFFE0E9E4.toInt())
+                setTextSize(15f)
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
-                setPadding(0, dp(5), 0, 0)
+                includeFontPadding = false
+                setPadding(0, dp(4), 0, 0)
             })
             if (h.durationMs > 0L && !complete) {
                 detail.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
                     max = 1000
                     progress = ((h.positionMs.toDouble() / h.durationMs).coerceIn(0.0, 1.0) * max).toInt()
                     progressTintList = android.content.res.ColorStateList.valueOf(ACCENT)
-                    progressBackgroundTintList = android.content.res.ColorStateList.valueOf(if (cinemaTheme) 0xFF3C6157.toInt() else 0xFFD2E5DE.toInt())
+                    progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0xFF4A665D.toInt())
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                }, LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(8) })
+                }, LinearLayout.LayoutParams(-1, dp(6)).apply { topMargin = dp(5) })
             }
             card.addView(detail, LinearLayout.LayoutParams(0, contentHeight, 1f))
             card.tag = "history:${historyWorkTitle(h)}"
@@ -6705,13 +6729,13 @@ class MainActivity : EdgeSwipeBackActivity() {
             }
             addView(caption, LinearLayout.LayoutParams(if (isTvDevice) -2 else -1, -2))
             applyFocusStyle(this, if (isTvDevice && cinemaTheme) {
-                if (kind == "live") 0xFF22574C.toInt() else Color.TRANSPARENT
+                if (kind == "live") 0xFF2A3934.toInt() else Color.TRANSPARENT
             }
                 else if (!isTvDevice && currentScreen == "recommend") 0xFFEDF3EA.toInt() else PANEL,
                 onFocusChanged = { focused ->
                     icon.tintColor = if (focused) Color.WHITE else INK
                     caption.setTextColor(if (focused) Color.WHITE else INK)
-                    if (focused) background = GradientDrawable().apply {
+                    if (focused && !adultTvHomeTheme) background = GradientDrawable().apply {
                         setColor(if (cinemaTheme) 0xFF17695C.toInt() else ACCENT)
                         cornerRadius = dp(14).toFloat()
                         setStroke(dp(2), 0xFFB8DED4.toInt())
@@ -7337,12 +7361,13 @@ class MainActivity : EdgeSwipeBackActivity() {
 
     private fun childrenCard(width: Int, height: Int): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(4), dp(4), dp(4), dp(4))
+        val cardInset = dp(if (tvChildrenTheme) 7 else 4)
+        setPadding(cardInset, cardInset, cardInset, cardInset)
         isFocusable = true
         isClickable = true
         clipChildren = false
         val art = FrameLayout(this@MainActivity).apply {
-            background = GradientDrawable().apply { setColor(0xFFD9F1E7.toInt()); cornerRadius = dp(10).toFloat() }
+            background = GradientDrawable().apply { setColor(if (tvChildrenTheme) 0xFF1D3440.toInt() else 0xFFD9F1E7.toInt()); cornerRadius = dp(10).toFloat() }
             clipToOutline = true
             addView(ChildrenArtworkView(this@MainActivity), FrameLayout.LayoutParams(-1, -1))
             addView(ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP },
@@ -7356,12 +7381,12 @@ class MainActivity : EdgeSwipeBackActivity() {
         addView(art, LinearLayout.LayoutParams(-1, height))
         addView(TextView(this@MainActivity).apply {
             gravity = Gravity.CENTER
-            setTextColor(INK); setTextSize(if (isTvDevice) 16f else 14f)
+            setTextColor(INK); setTextSize(if (isTvDevice) 17f else 14f)
             setTypeface(null, Typeface.BOLD); maxLines = 2; minLines = if (isTvDevice) 2 else 1
             ellipsize = android.text.TextUtils.TruncateAt.END
-            setPadding(dp(2), dp(if (isTvDevice) 7 else 4), dp(2), dp(2))
+            if (isTvDevice) setPadding(dp(3), dp(6), dp(3), dp(3)) else setPadding(dp(2), dp(4), dp(2), dp(2))
         }, LinearLayout.LayoutParams(-1, -2))
-        applyFocusStyle(this, PANEL, focusScale = 1.02f)
+        applyFocusStyle(this, PANEL, focusScale = if (tvChildrenTheme) 1.01f else 1.02f)
     }
 
     private fun bindChildrenCard(card: LinearLayout, title: String, width: Int, height: Int) {
@@ -7388,6 +7413,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         addView(titleText(title, if (isTvDevice) 26f else 22f).apply {
             setTypeface(null, Typeface.BOLD)
             setPadding(dp(10), 0, 0, 0)
+            if (tvChildrenTheme) { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setTextSize(28f) }
         }, LinearLayout.LayoutParams(0, -2, 1f))
     }
 
@@ -7398,22 +7424,33 @@ class MainActivity : EdgeSwipeBackActivity() {
         syncChildrenPinnedCovers()
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pagePad(40), dp(18), pagePad(40), dp(24))
+            setPadding(pagePad(40), dp(if (isTvDevice) 2 else 18), pagePad(40), dp(24))
         }
-        col.addView(childrenHeader("儿童乐园") { showRecommend() })
-        col.addView(button("${ChildrenQuota.label(this)} · 家长设置 / 加时") {
+        val header = childrenHeader("儿童乐园") { showRecommend() }
+        val quotaButton = button("${ChildrenQuota.label(this)} · 家长设置 / 加时") {
             ChildrenQuota.parent(this) {
                 if (currentScreen == "children") {
                     quotaLabelView?.text = "${ChildrenQuota.label(this)} · 家长设置 / 加时"
                 }
             }
-        }.also { quotaLabelView = it })
+        }.also { quotaLabelView = it }
+        if (isTvDevice) {
+            quotaButton.textSize = 16f
+            quotaButton.setPadding(dp(14), dp(6), dp(14), dp(6))
+            header.addView(quotaButton)
+            header.setPadding(pagePad(40), dp(10), pagePad(40), dp(8))
+        } else {
+            col.addView(header)
+            col.addView(quotaButton)
+        }
         var firstCard: View? = null
         val focusViews = mutableMapOf<String, View>()
         val catalogTitles = ChildrenCatalog.preloadOrder().map(::normalizeSeries).toSet()
         val recentChildren = prefs.history().filter { normalizeSeries(it.seriesTitle.ifEmpty { historyTitle(it) }) in catalogTitles }.take(3)
         if (recentChildren.isNotEmpty()) {
-            col.addView(titleText("继续看", if (isTvDevice) 20f else 18f))
+            col.addView(titleText("继续看", if (isTvDevice) 22f else 18f).apply {
+                if (isTvDevice) { setTypeface(null, Typeface.BOLD); setPadding(dp(2), dp(6), 0, dp(5)) }
+            })
             val recentRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             recentChildren.forEach { entry ->
                 val cardWidth = if (isTvDevice) dp(200) else dp(150)
@@ -7437,21 +7474,37 @@ class MainActivity : EdgeSwipeBackActivity() {
             setPadding(dp(6), dp(4), dp(6), dp(12))
         })
         val columns = if (isTvDevice) 3 else 2
-        val width = ((resources.displayMetrics.widthPixels - pagePad(40) * 2 - dp(20) - dp(8) * (columns - 1)) / columns).coerceAtLeast(dp(72))
-        val height = if (isTvDevice) dp(110) else (width * .62f).toInt()
+        val width = ((resources.displayMetrics.widthPixels - pagePad(40) * 2 - dp(if (isTvDevice) 24 else 20) - dp(8) * (columns - 1)) / columns).coerceAtLeast(dp(72))
+        val height = if (isTvDevice) (width * .53f).toInt().coerceIn(dp(106), dp(142)) else (width * .62f).toInt()
         ChildrenCatalog.sections.forEachIndexed { index, section ->
             val panel = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(10), dp(8), dp(10), dp(8))
+                setPadding(dp(if (isTvDevice) 12 else 10), dp(8), dp(if (isTvDevice) 12 else 10), dp(if (isTvDevice) 10 else 8))
                 background = GradientDrawable().apply {
-                    setColor(PANEL); cornerRadius = dp(16).toFloat()
+                    setColor(if (isTvDevice) childSectionSurface(index) else PANEL); cornerRadius = dp(16).toFloat()
                     setStroke(dp(1), BORDER)
                 }
             }
             val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-            head.addView(titleText("${section.age}  ${section.title}", if (isTvDevice) 20f else 18f).apply {
-                setTypeface(null, Typeface.BOLD); setTextColor(ACCENT)
-            }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (isTvDevice) {
+                head.addView(TextView(this).apply {
+                    text = section.age
+                    setTextSize(16f)
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(0xFF192E35.toInt())
+                    setPadding(dp(13), dp(6), dp(13), dp(6))
+                    background = GradientDrawable().apply {
+                        setColor(childAccent(index)); cornerRadius = dp(10).toFloat()
+                    }
+                }, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(11) })
+                head.addView(titleText(section.title, 22f).apply {
+                    setTypeface(null, Typeface.BOLD)
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+            } else {
+                head.addView(titleText("${section.age}  ${section.title}", 18f).apply {
+                    setTypeface(null, Typeface.BOLD); setTextColor(ACCENT)
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+            }
             val more = button("全部 ›") {
                 childrenOverviewFocus = "more:$index"
                 childrenOverviewScrollY = childrenOverviewScroll?.scrollY ?: 0
@@ -7543,11 +7596,19 @@ class MainActivity : EdgeSwipeBackActivity() {
             addView(col)
         }
         childrenOverviewScroll = scroll
-        setScreen(scroll, focusFirst = false)
+        if (isTvDevice) {
+            val shell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(header, LinearLayout.LayoutParams(-1, -2))
+                addView(View(this@MainActivity).apply { setBackgroundColor(BORDER) }, LinearLayout.LayoutParams(-1, dp(1)))
+                addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+            }
+            setScreen(shell, focusFirst = false)
+        } else setScreen(scroll, focusFirst = false)
         scroll.post {
             if (currentScreen != "children") return@post
             scroll.scrollTo(0, childrenOverviewScrollY)
-            if (isTvDevice) (focusViews[childrenOverviewFocus] ?: firstCard)?.requestFocus()
+            if (isTvDevice) (focusViews[childrenOverviewFocus] ?: firstCard ?: quotaButton)?.requestFocus()
         }
         prefetchChildrenCovers(maxOf(width, dp(240)), maxOf(height, dp(130)))
     }
@@ -7565,14 +7626,22 @@ class MainActivity : EdgeSwipeBackActivity() {
         childrenSectionIndex = index
         val rootColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pagePad(40), dp(18), pagePad(40), dp(18))
+            setPadding(pagePad(40), dp(if (isTvDevice) 12 else 18), pagePad(40), dp(18))
         }
-        rootColumn.addView(childrenHeader("${section.age}  ${section.title}") { showChildren() })
+        val header = childrenHeader("${section.age}  ${section.title}") { showChildren() }
+        if (isTvDevice) {
+            (header.getChildAt(1) as TextView).setTextColor(childAccent(index))
+            header.setPadding(0, 0, 0, dp(8))
+        }
+        rootColumn.addView(header)
         val hint = hintText("")
-        val selectedName = hintText("").apply { maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END }
+        val selectedName = hintText("").apply {
+            maxLines = 2; ellipsize = android.text.TextUtils.TruncateAt.END
+            if (isTvDevice) { setTextColor(childAccent(index)); setTextSize(17f); setTypeface(null, Typeface.BOLD) }
+        }
         val columns = if (isTvDevice) 4 else 2
         val width = ((resources.displayMetrics.widthPixels - pagePad(40) * 2 - dp(12) * (columns - 1)) / columns).coerceAtLeast(dp(110))
-        val height = if (isTvDevice) dp(130) else dp(105)
+        val height = if (isTvDevice) (width * .56f).toInt().coerceIn(dp(106), dp(150)) else dp(105)
         val filterPositions = mutableMapOf<Int, Pair<Int, Int>>()
         var items: List<String> = section.titles
         lateinit var grid: GridView
@@ -7784,6 +7853,19 @@ class MainActivity : EdgeSwipeBackActivity() {
         parent.addView(feature, LinearLayout.LayoutParams(-1, height).apply { topMargin = dp(if (isTvDevice) 14 else 8); bottomMargin = dp(4) })
     }
 
+    private fun compactTvHomeButton(button: Button) {
+        val fontScale = resources.configuration.fontScale.coerceIn(1f, 1.5f)
+        val buttonHeight = dp((40 * fontScale).toInt())
+        button.layoutParams = LinearLayout.LayoutParams(-2, buttonHeight)
+        button.minimumHeight = 0; button.minHeight = 0
+        button.minimumWidth = dp(60); button.minWidth = dp(60)
+        button.setTextSize(16f)
+        button.setPadding(dp(12), dp(4), dp(12), dp(4))
+        button.elevation = 0f
+        button.stateListAnimator = null
+        applyFocusStyle(button, PANEL, button, focusScale = 1f)
+    }
+
     private fun showRecommend(historyFocusTitle: String? = null) {
         currentScreen = "recommend"
         scheduleRecommendRetry()
@@ -7796,7 +7878,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             // Header and poster grid share the RecyclerView's outer gutters on both devices.
-            setPadding(0, dp(if (isTvDevice) 17 else 22), 0, dp(16))
+            setPadding(0, dp(if (isTvDevice) 10 else 22), 0, dp(16))
         }
         val brandBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -7847,15 +7929,15 @@ class MainActivity : EdgeSwipeBackActivity() {
                 gravity = Gravity.CENTER_VERTICAL
                 clipChildren = false; clipToPadding = false
             }
-            bar.addView(brandBar, LinearLayout.LayoutParams(-2, dp(58)).apply { rightMargin = dp(16) })
+            bar.addView(brandBar, LinearLayout.LayoutParams(-2, dp(50)).apply { rightMargin = dp(16) })
             bar.addView(View(this).apply { setBackgroundColor(0x38BDE9DC) },
                 LinearLayout.LayoutParams(dp(1), dp(26)).apply { rightMargin = dp(10) })
             tiles.forEach { tile ->
-                bar.addView(tile, LinearLayout.LayoutParams(-2, dp(52), 1f))
+                bar.addView(tile, LinearLayout.LayoutParams(-2, dp(46), 1f))
             }
             val live = homeTile("live", "电视直播") { openLiveFromHome() }
-            bar.addView(live, LinearLayout.LayoutParams(-2, dp(52)).apply { leftMargin = dp(12) })
-            col.addView(hScroll(bar).apply { isFillViewport = true }, LinearLayout.LayoutParams(-1, dp(60)))
+            bar.addView(live, LinearLayout.LayoutParams(-2, dp(46)).apply { leftMargin = dp(12) })
+            col.addView(hScroll(bar).apply { isFillViewport = true }, LinearLayout.LayoutParams(-1, dp(52)))
             col.addView(View(this).apply { setBackgroundColor(0x26BDE9DC) },
                 LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(5) })
             homeBar = bar
@@ -7911,12 +7993,15 @@ class MainActivity : EdgeSwipeBackActivity() {
         val titleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(14), 0, dp(9))
+            setPadding(0, dp(if (isTvDevice) 5 else 14), 0, dp(if (isTvDevice) 4 else 9))
         }
         titleRow.addView(
-            titleText("最新热门推荐", if (isTvDevice) 25f else 21f).apply {
+            titleText("最新热门推荐", if (isTvDevice) {
+                if (resources.configuration.screenWidthDp < 760) 20f else 23f
+            } else 21f).apply {
                 setTextColor(INK)
                 setTypeface(null, Typeface.BOLD)
+                if (isTvDevice) { isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.END; includeFontPadding = false }
             },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
@@ -7956,6 +8041,13 @@ class MainActivity : EdgeSwipeBackActivity() {
             })
             loadRecommend()
         })
+        if (isTvDevice) {
+            // One compact horizontal band with centered title and filters; retain a flexible title width.
+            for (i in 1 until titleRow.childCount) {
+                val filter = titleRow.getChildAt(i) as? Button ?: continue
+                compactTvHomeButton(filter)
+            }
+        }
         col.addView(titleRow)
         homeFilterRow = titleRow
         homeLoadingHint = null
@@ -8296,7 +8388,13 @@ class MainActivity : EdgeSwipeBackActivity() {
         val gap = dp(if (isTvDevice) 18 else 12) * (columns - 1)
         val posterWidth = if (isTvDevice) tvHomeLayout().posterWidthPx(resources.displayMetrics.widthPixels, dp(tvHomeLayout().sideDp), dp(2))
             else (resources.displayMetrics.widthPixels - sidePadding - gap) / columns
-        return intArrayOf(posterWidth, (posterWidth * 1.43f).toInt())
+        val naturalHeight = (posterWidth * 1.43f).toInt()
+        val posterHeight = if (adultTvHomeTheme) {
+            val chromeDp = (if (homeHasHistory) 335 else 180) +
+                (55 * (resources.configuration.fontScale.coerceAtLeast(1f) - 1f)).toInt()
+            naturalHeight.coerceAtMost(dp((resources.configuration.screenHeightDp - chromeDp).coerceAtLeast(132)))
+        } else naturalHeight
+        return intArrayOf(posterWidth, posterHeight)
     }
 
     /** 空的海报单元格（图片位 + 剧名 + 评分）。GridView 与 RecyclerView 共用同一份结构 */
@@ -8309,9 +8407,9 @@ class MainActivity : EdgeSwipeBackActivity() {
                 ImageView(this@MainActivity).apply {
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, posterHeight)
-                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    scaleType = if (adultTvHomeTheme) ImageView.ScaleType.FIT_CENTER else ImageView.ScaleType.CENTER_CROP
                     background = GradientDrawable().apply {
-                        setColor(0xFFDDEAE2.toInt())
+                        setColor(if (adultTvHomeTheme) 0xFF22302D.toInt() else 0xFFDDEAE2.toInt())
                         cornerRadius = dp(14).toFloat()
                     }
                     clipToOutline = true
@@ -8323,7 +8421,7 @@ class MainActivity : EdgeSwipeBackActivity() {
                     setTextColor(INK)
                     setTypeface(null, Typeface.BOLD)
                     maxLines = 2
-                    setPadding(0, dp(9), 0, 0)
+                    setPadding(0, dp(if (adultTvHomeTheme) 5 else 9), 0, 0)
                 },
             )
             addView(TextView(this@MainActivity).apply {
@@ -8384,6 +8482,12 @@ class MainActivity : EdgeSwipeBackActivity() {
         val urls = (listOf(cover, cached) + alternatives).filter { it.isNotBlank() }.distinct()
         fun show(url: String, bitmap: android.graphics.Bitmap) {
             if (!subscription.get() || requestApi !== api) return
+            if (adultTvHomeTheme && image.scaleType == ImageView.ScaleType.FIT_CENTER && image.drawable == null) {
+                // Do not let the title placeholder show through the letterboxed sides.
+                image.background = GradientDrawable().apply {
+                    setColor(0xFF22302D.toInt()); cornerRadius = dp(14).toFloat()
+                }
+            }
             if (!isTvDevice || (image.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap !== bitmap) image.setImageBitmap(bitmap)
             prefs.rememberArtworkUrl(artworkKey, url)
             onArtworkReady(url)

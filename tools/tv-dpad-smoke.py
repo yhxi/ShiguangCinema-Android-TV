@@ -151,6 +151,24 @@ class Adb:
             time.sleep(0.2)
 
 
+def history_screen(root):
+    items = labels(root)
+    grid = any(n.get("package") == PACKAGE and n.get("class") == "android.widget.GridView"
+               for n in root.iter("node"))
+    return has_title(items, "全部历史") and grid and any(
+        "选中即从上次位置继续播放" in item for item in items)
+
+
+def run_history(tv, args):
+    tv.move(args.home_path)
+    tv.wait("all-history entry focused",
+            lambda xml: home_screen(xml) and has_title(focus_labels(xml), "全部历史"))
+    tv.key("KEYCODE_DPAD_CENTER", "MainActivity")
+    tv.wait("populated history grid displayed without crash", history_screen)
+    tv.key("KEYCODE_BACK", "MainActivity")
+    tv.wait("returned to homepage from all history", home_screen)
+    print("TV all-history route PASS.")
+
 def run(args):
     tv = Adb(args.adb, args.serial, args.timeout)
     if tv.run("get-state").strip() != "device":
@@ -160,6 +178,9 @@ def run(args):
         raise SmokeError("Specified device is not an Android TV / Leanback emulator")
     tv.guard("MainActivity")
     tv.wait("homepage visible", lambda xml: home_screen(xml))
+    if args.history_only:
+        run_history(tv, args)
+        return
     tv.move(args.home_path)
     tv.wait("home target focused", lambda xml: has_title(focus_labels(xml), args.title))
     tv.key("KEYCODE_DPAD_CENTER", "MainActivity")
@@ -276,7 +297,7 @@ class ParserTests(unittest.TestCase):
                 received.append(("entered", activity))
 
         args = SimpleNamespace(adb="adb", serial="fixture", timeout=5, title="Fixture",
-                               episode=2, home_path=["DOWN"],
+                               episode=2, history_only=False, home_path=["DOWN"],
                                result_path=["RIGHT"], episode_path=["DOWN"])
         with patch(__name__ + ".Adb", FakeAdb), contextlib.redirect_stdout(io.StringIO()):
             run(args)
@@ -288,21 +309,44 @@ class ParserTests(unittest.TestCase):
         self.assertEqual([x for x in received if x[0] == "entered"],
                          [("entered", "PlayerActivity")])
 
+    def test_history_entry_requires_real_populated_history_grid(self):
+        home = self.node(f'<node package="{PACKAGE}" text="电视直播"/>'
+                         f'<node package="{PACKAGE}" focused="true" text="全部历史"/>')
+        empty = self.node(f'<node package="{PACKAGE}" text="全部历史"/>'
+                          f'<node package="{PACKAGE}" text="还没有观看记录。"/>')
+        history = self.node(f'<node package="{PACKAGE}" text="全部历史"/>'
+                            f'<node package="{PACKAGE}" text="选中即从上次位置继续播放 · 长按"/>'
+                            f'<node package="{PACKAGE}" class="android.widget.GridView"/>')
+        self.assertFalse(history_screen(home))
+        self.assertFalse(history_screen(empty))
+        self.assertTrue(history_screen(history))
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        frames = iter([home, history, home])
+        tv = Mock()
+        tv.wait.side_effect = lambda label, predicate: self.assertTrue(predicate(next(frames)))
+        run_history(tv, SimpleNamespace(home_path=["DOWN"]))
+        self.assertEqual([call.args for call in tv.key.call_args_list],
+                         [("KEYCODE_DPAD_CENTER", "MainActivity"),
+                          ("KEYCODE_BACK", "MainActivity")])
+
 def main():
     if sys.argv[1:] == ["--self-test"]:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(ParserTests)
         return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True, help="Existing authorized device serial; never auto-select")
-    parser.add_argument("--title", required=True, help="Unique, approved, locally controlled fixture visible on home")
-    parser.add_argument("--episode", required=True, type=int)
+    parser.add_argument("--history-only", action="store_true", help="Verify populated All History opens and returns")
+    parser.add_argument("--title", help="Unique, approved, locally controlled fixture visible on home")
+    parser.add_argument("--episode", type=int)
     parser.add_argument("--home-path", type=path_arg, default=[])
     parser.add_argument("--result-path", type=path_arg, default=[])
     parser.add_argument("--episode-path", type=path_arg, default=[])
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--adb", default="adb")
     args = parser.parse_args()
-    if args.episode < 1 or not args.title.strip() or not 5 <= args.timeout <= 180:
+    if not 5 <= args.timeout <= 180 or (not args.history_only and
+            (args.episode is None or args.episode < 1 or not args.title or not args.title.strip())):
         parser.error("Positive episode, nonempty title, timeout 5–180 seconds required")
     try:
         run(args)
