@@ -56,3 +56,25 @@ python tools/tv-dpad-smoke.py --serial emulator-5554 --history-only --home-path 
 ```
 
 脚本确认「全部历史」打开后真实历史网格仍在前台，再返回首页；不会选播或删除历史。离线模拟不代表真机运行通过。
+## TV 性能记录与回归（v1.5.14 起）
+
+仅在明确授权、已接通的独立电视或 Leanback 模拟器上运行。应用通过 `ShiguangTvPerf` 固定标签记录实际指标与耗时（毫秒）；不记录账号、密码、地址、标题、片源和用户内容。电脑收集工具 `tools/tv-perf.py` 仅查询指定序列号的上述日志和应用 PSS 内存，不修改设置，不安装/连接设备，不清空系统日志，不主动控制网络。JSON 只含匿名指标统计（样本数、最小、中位数、P95、最大）、相对内存采样时间及 PSS 数值。未出现的指标单列缺失，不能算通过。
+
+```powershell
+python tools/tv-perf.py --self-test
+python tools/tv-perf.py --serial emulator-5554 --seconds 600 --sample-every 30 --expect HOME_READY --expect SEARCH_FIRST_RESULTS --expect PLAY_FIRST_FRAME --output tv-perf-run1.json
+```
+
+看到 READY 后，才在电视上操作。建议使用相同设备、相同网络、已授权的可控测试片源，分别进行旧版和新版至少 5 次采样；比较中位数/P95，而不是单次偶然值。用 `--expect` 按实际场景校验指标是否采到；缺失所需指标或所有指标均未采到时，退出码 2。
+
+| 场景 | 验收方法 | 指标 |
+| --- | --- | --- |
+| 冷启动 | 独立测试机上先结束应用进程（不清除缓存/账号数据），再从桌面启动；重复 5 次。确认首页实际显示，不把后台榜单全部加载当作首屏 | HOME_READY |
+| 首批搜索 | 使用同一受控关键词和同一片源，冷/热缓存分开；确认出现首批非空结果，未完成的查询仍可后台加载 | SEARCH_FIRST_RESULTS |
+| 点播首帧 | 点击播放，核对实际首帧而非播放器 Activity 或 READY 状态 | PLAY_FIRST_FRAME |
+| 快速换集 | 用合法测试剧集连续切换，确认最终集数正确且出画；取消/过期请求不应记为成功 | EPISODE_FIRST_FRAME |
+| 断网恢复 | 仅在独立测试环境人工中断/恢复测试网络，核对恢复出画或进度确实前进 | NETWORK_RECOVERY / LIVE_NETWORK_RECOVERY |
+| 直播首帧 | 选择可控直播频道并确认出画 | LIVE_FIRST_FRAME |
+| 长时间运行 | 30 秒以上采样间隔，按实际使用重复播放、换集、返回，必要时运行 1–2 小时；检查 PSS 趋势与空采样，不能以 PSS 单个值断定泄漏 | memorySamples（相对时间和 PSS KB） |
+
+离线自测只验证解析、过滤、去重、统计和缺失处理，JVM 测试验证固定字段格式；未接通真实电视时不能声称取得真实性能数据。即便有首帧指标，也仍需人工检查音画同步、实际画面、焦点和卡顿，日志不替代画质验收。

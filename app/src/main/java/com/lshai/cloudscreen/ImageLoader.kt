@@ -59,6 +59,10 @@ class ImageLoader(private val context: Context, api: Api) {
     private val scheduled = HashMap<String, ImageTask>()
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var closed = false
+    @Volatile private var speculativePaused = false
+
+    fun pauseSpeculation(paused: Boolean) { speculativePaused = paused }
+    fun trimMemoryCache() { cache.trimToSize(cacheLimitKb / 2) }
 
     /** 正在下载的图：同一个 key 的后续请求排队等结果，不再各自发起下载 */
     private data class ImageCallback(val ready: (Bitmap?) -> Unit, val preview: ((Bitmap) -> Unit)?, val cancelled: (() -> Unit)?, val needed: () -> Boolean, val foreground: Boolean)
@@ -76,7 +80,7 @@ class ImageLoader(private val context: Context, api: Api) {
         url: String, reqWidth: Int, reqHeight: Int,
         onCancelled: (() -> Unit)? = null, background: Boolean = false, needed: () -> Boolean = { true }, onPreview: ((Bitmap) -> Unit)? = null, onReady: (Bitmap?) -> Unit,
     ) {
-        if (closed) { onCancelled?.invoke(); return }
+        if (closed || (background && speculativePaused)) { onCancelled?.invoke() ?: onReady(null); return }
         if (url.isEmpty()) { onReady(null); return }
         val key = "$url@${reqWidth}x$reqHeight"
         cache.get(key)?.let { onReady(it); return }
@@ -96,7 +100,7 @@ class ImageLoader(private val context: Context, api: Api) {
         try {
             val task = ImageTask(if (background) 1 else 0, requestOrder.incrementAndGet()) {
                 if (closed || generation.get() != requestGeneration) return@ImageTask
-                val useful = synchronized(inFlight) { inFlight[key]?.any { it.needed() } == true }
+                val useful = synchronized(inFlight) { inFlight[key]?.any { it.needed() && (!speculativePaused || it.foreground) } == true }
                 if (!useful) {
                     main.post { deliver(key, requestGeneration, null) }
                     return@ImageTask

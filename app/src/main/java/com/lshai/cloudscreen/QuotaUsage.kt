@@ -13,3 +13,12 @@ internal fun addQuotaDetail(details: MutableMap<String, Long>, title: String, ch
     if (newDay) details.clear()
     if (charged > 0L && title.isNotBlank()) details[title] = (details[title] ?: 0L) + charged
 }
+
+/** Exhaustion blocks play requests even if the decoder has not started rendering. */
+internal fun quotaBlocksPlay(child: Boolean, remaining: Long): Boolean = child && remaining <= 0L
+
+internal fun quotaRemainingLabel(remaining: Long, tv: Boolean): String = when {
+    remaining <= 0L -> "今日已用完"
+    tv && remaining <= 60_000L -> "今日剩余 ${(remaining + 999) / 1000} 秒"
+    else -> "今日剩余 ${(remaining + 59_999) / 60_000} 分钟"
+}

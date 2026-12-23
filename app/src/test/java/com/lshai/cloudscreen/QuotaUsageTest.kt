@@ -28,4 +28,18 @@ class QuotaUsageTest {
         assertFalse(details.containsKey("小猪佩奇"))
         assertEquals(1_000L, details["海底小纵队"])
     }
+    @Test fun exhaustedChildCannotRequestPlaybackEvenWhileBuffering() {
+        assertTrue(quotaBlocksPlay(true, 0L))
+        assertTrue(quotaBlocksPlay(true, -1L))
+        assertFalse(quotaBlocksPlay(false, 0L))
+        assertFalse(quotaBlocksPlay(true, 1L))
+        assertFalse(quotaBlocksPlay(true, 15 * 60_000L))
+    }
+    @Test fun tvCountdownIsPreciseWithoutChangingPhoneLabel() {
+        assertEquals("今日已用完", quotaRemainingLabel(0L, true))
+        assertEquals("今日剩余 1 秒", quotaRemainingLabel(1L, true))
+        assertEquals("今日剩余 60 秒", quotaRemainingLabel(60_000L, true))
+        assertEquals("今日剩余 2 分钟", quotaRemainingLabel(60_001L, true))
+        assertEquals("今日剩余 1 分钟", quotaRemainingLabel(1L, false))
+    }
 }

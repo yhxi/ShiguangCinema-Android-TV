@@ -613,6 +613,8 @@ class Prefs(ctx: Context) {
         .put("episodeCount", f.episodeCount)
         .put("checkedAt", f.checkedAt)
         .put("newEpisodes", f.newEpisodes)
+        .put("year", f.year)
+        .put("typeName", f.typeName)
 
     fun favorites(): MutableList<Favorite> = synchronized(playbackLock) {
         val raw = sp.getString("favorites", null) ?: return@synchronized mutableListOf()
@@ -634,6 +636,8 @@ class Prefs(ctx: Context) {
                         episodeCount = o.optInt("episodeCount", 0),
                         checkedAt = o.optLong("checkedAt", 0L),
                         newEpisodes = o.optInt("newEpisodes", 0),
+                        year = o.optString("year", ""),
+                        typeName = o.optString("typeName", ""),
                     ),
                 )
             }
@@ -650,42 +654,46 @@ class Prefs(ctx: Context) {
         sp.edit().putString("favorites", arr.toString()).apply()
     }
 
-    fun isFavorite(title: String): Boolean =
-        title.isNotEmpty() && favorites().any { it.title == title }
+    fun favoriteMatch(candidate: Favorite): Favorite? = synchronized(playbackLock) {
+        val list = favorites()
+        val idx = list.indexOfFirst { sameFavorite(it, candidate) }
+        if (idx < 0) return@synchronized null
+        val existing = list[idx]
+        if (existing.year.isBlank() || existing.typeName.isBlank()) {
+            val migrated = existing.copy(year = existing.year.ifBlank { candidate.year },
+                typeName = existing.typeName.ifBlank { candidate.typeName })
+            if (migrated != existing) {
+                list[idx] = migrated
+                saveFavorites(list)
+                return@synchronized migrated
+            }
+        }
+        existing
+    }
 
-    fun favoriteOf(title: String): Favorite? = favorites().firstOrNull { it.title == title }
-
-    fun addFavorite(f: Favorite) {
-        val list = favorites().filterNot { it.title == f.title }.toMutableList()
+    fun addFavorite(f: Favorite) = synchronized(playbackLock) {
+        val list = favorites().filterNot { sameFavorite(it, f) }.toMutableList()
         list.add(0, f)
         while (list.size > 100) list.removeAt(list.size - 1)
         saveFavorites(list)
     }
 
-    fun removeFavorite(title: String) {
-        saveFavorites(favorites().filterNot { it.title == title })
+    fun removeFavorite(f: Favorite) = synchronized(playbackLock) {
+        saveFavorites(favorites().filterNot { favoriteIdentity(it) == favoriteIdentity(f) || sameFavorite(it, f) })
     }
 
-    /**
-     * 检查更新后回写：集数变多了就记下新增数量并把基准抬到新集数，
-     * 这样同一次更新只会提示一次。
-     */
-    fun markFavoriteChecked(title: String, episodes: Int, now: Long = System.currentTimeMillis()) {
+    fun markFavoriteChecked(favorite: Favorite, episodes: Int, now: Long = System.currentTimeMillis()) = synchronized(playbackLock) {
         val list = favorites()
-        val idx = list.indexOfFirst { it.title == title }
-        if (idx < 0) return
-        val f = list[idx]
-        val grown = if (f.episodeCount > 0 && episodes > f.episodeCount) episodes - f.episodeCount else 0
-        list[idx] = f.copy(
-            episodeCount = if (episodes > 0) episodes else f.episodeCount,
-            checkedAt = now,
-            newEpisodes = grown,
-        )
-        saveFavorites(list)
+        val idx = list.indexOfFirst { sameFavorite(it, favorite) || favoriteIdentity(it) == favoriteIdentity(favorite) }
+        if (idx >= 0) {
+            list[idx] = updatedFavorite(list[idx], episodes, now)
+            saveFavorites(list)
+        }
     }
 
-    /** 首页入口上要显示「有新集」的数量 */
-    fun favoriteUpdateCount(): Int = favorites().count { it.newEpisodes > 0 }
+    fun pendingEpisodes(f: Favorite): Int = pendingFavoriteEpisodes(f, history().firstOrNull { favoriteHistoryMatch(f, it) })
+
+    fun favoriteUpdateCount(): Int = favorites().count { pendingEpisodes(it) > 0 }
 
     /* ---------------------------------------------------------------- 外挂字幕 */
 
@@ -803,8 +811,8 @@ class Prefs(ctx: Context) {
      * 公共采集站的 m3u8 首片经常要 1~3 秒，默认给"均衡"。
      */
     var bufferMode: Int
-        get() = sp.getInt("buffer_mode", 1).coerceIn(0, 2)
-        set(v) = sp.edit().putInt("buffer_mode", v.coerceIn(0, 2)).apply()
+        get() = sp.getInt("buffer_mode", 1).coerceIn(0, 3)
+        set(v) = sp.edit().putInt("buffer_mode", v.coerceIn(0, 3)).apply()
 
     /** 首页推荐取哪个榜单："" = 最新+热门混合，"最新"，"热门" */
     var recommendTag: String
@@ -890,7 +898,14 @@ class Prefs(ctx: Context) {
      * 首页推荐落盘。启动时先用上次的海报墙渲染，网络回来再替换 ——
      * 冷启动/断网/服务端慢的时候，首页不再是空白。
      */
-    fun saveRecommendCache(mediaType: String, items: List<DoubanItem>) {
+    var lastRecommendType: String
+        get() = sp.getString(scoped("recommend_type"), "tv")?.takeIf { it in listOf("tv", "movie", "show") } ?: "tv"
+        set(value) = sp.edit().putString(scoped("recommend_type"), value).apply()
+
+    private fun recommendCacheKey(mediaType: String, tag: String) =
+        "recommend_cache_v3:" + recommendationCacheIdentity(serverUrl, mediaType, tag)
+
+    fun saveRecommendCache(mediaType: String, items: List<DoubanItem>, tag: String = recommendTag) {
         if (items.isEmpty()) return
         val arr = JSONArray()
         items.take(120).forEach { d ->
@@ -901,14 +916,18 @@ class Prefs(ctx: Context) {
             )
         }
         sp.edit()
-            .putString("recommend_cache", JSONObject().put("type", mediaType).put("items", arr).toString())
-            .putLong("recommend_cache_at", System.currentTimeMillis())
+            .putString(recommendCacheKey(mediaType, tag), JSONObject().put("type", mediaType).put("items", arr).toString())
             .apply()
     }
 
     /** 返回 (分类, 列表)；没有缓存返回 null */
-    fun loadRecommendCache(): Pair<String, List<DoubanItem>>? {
-        val text = sp.getString("recommend_cache", "") ?: ""
+    fun loadRecommendCache(mediaType: String? = null, tag: String = recommendTag): Pair<String, List<DoubanItem>>? {
+        val wantedType = mediaType ?: lastRecommendType
+        val scopedText = sp.getString(recommendCacheKey(wantedType, tag), "").orEmpty()
+        // Legacy v1.5.13 cache had no tag/server metadata. Import at most once on startup, never on an explicit switch.
+        val legacy = scopedText.isEmpty() && mediaType == null && !sp.contains("recommend_cache_v3_migrated")
+        val text = if (legacy) sp.getString("recommend_cache", "").orEmpty() else scopedText
+        if (legacy) sp.edit().putBoolean("recommend_cache_v3_migrated", true).apply()
         if (text.isEmpty()) return null
         return try {
             val o = JSONObject(text)
@@ -920,10 +939,43 @@ class Prefs(ctx: Context) {
                 if (title.isEmpty()) continue
                 list.add(DoubanItem(title, d.optString("cover", ""), d.optString("rating", ""), d.optString("id", "")))
             }
-            if (list.isEmpty()) null else o.optString("type", "tv") to list
+            val type = o.optString("type", wantedType)
+            if (legacy && type in listOf("tv", "movie", "show") && list.isNotEmpty()) {
+                saveRecommendCache(type, list, tag)
+                lastRecommendType = type
+            }
+            if (list.isEmpty()) null else type to list
         } catch (_: Exception) {
             null
         }
+    }
+
+    private val rankLock = Any()
+    private fun searchRanks(): MutableMap<String, SearchRankSample> = runCatching {
+        val o = JSONObject(sp.getString(scoped("search_source_ranks"), "{}").orEmpty())
+        o.keys().asSequence().mapNotNull { key ->
+            val v = o.optJSONObject(key) ?: return@mapNotNull null
+            key to SearchRankSample(v.optInt("success"), v.optInt("failure"), v.optLong("ms", 2500), v.optLong("at"))
+        }.toMap().toMutableMap()
+    }.getOrDefault(mutableMapOf())
+
+    fun rankedSearchSources(sources: List<SourceConfig>, now: Long = System.currentTimeMillis()): List<SourceConfig> = synchronized(rankLock) {
+        val rank = searchRanks()
+        sources.sortedByDescending { rank[stableDigest(it.url)]?.rank(now) ?: 0.0 }
+    }
+
+    fun recordSearchOutcome(sourceUrl: String, success: Boolean, elapsedMs: Long, expectedServer: String) = synchronized(rankLock) {
+        if (expectedServer != serverUrl) return@synchronized
+        val ranks = searchRanks()
+        val now = System.currentTimeMillis()
+        val key = stableDigest(sourceUrl)
+        ranks[key] = (ranks[key] ?: SearchRankSample()).updated(success, elapsedMs, now)
+        val o = JSONObject()
+        ranks.entries.sortedByDescending { it.value.lastAt }.take(128).forEach { (k, v) ->
+            o.put(k, JSONObject().put("success", v.successes).put("failure", v.failures)
+                .put("ms", v.latencyMs).put("at", v.lastAt))
+        }
+        sp.edit().putString(scoped("search_source_ranks"), o.toString()).apply()
     }
 
     /** Children's poster URL index, isolated by server and enabled source set. */
@@ -1069,7 +1121,12 @@ class Prefs(ctx: Context) {
         }
 
         val mergedHistory = mergeViewingHistory(history().map(::historyJson), importedHistory)
-        val mergedFavorites = (favorites().map(::favoriteJson) + importedFavorites).distinctBy { it.optString("title") }
+        val importedFavoriteRows = importedFavorites.map { f ->
+            Favorite(f.optString("title"), f.optString("cover"), f.optString("sourceName"), f.optString("vodId"),
+                f.optString("sourceUrl"), f.optInt("episodeCount"), f.optLong("checkedAt"),
+                f.optInt("newEpisodes"), f.optString("year"), f.optString("typeName"))
+        }
+        val mergedFavorites = mergeFavoriteRows(favorites(), importedFavoriteRows).map(::favoriteJson)
         val mergedSources = (importedSources + sources()).distinctBy { it.url }
         val editor = sp.edit()
             .putString("history", JSONArray(mergedHistory).toString())
@@ -1194,4 +1251,6 @@ data class Favorite(
     val checkedAt: Long = 0L,
     /** 检查出来的新增集数 */
     val newEpisodes: Int = 0,
+    val year: String = "",
+    val typeName: String = "",
 )

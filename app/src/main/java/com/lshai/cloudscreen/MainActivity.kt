@@ -242,6 +242,18 @@ class MainActivity : EdgeSwipeBackActivity() {
     private var busyCancellable = true
     /** 启动阶段的非模态提示：null = 不显示提示；仅首次连接时显示加载状态。 */
     private var bootNotice: String? = null
+    private var homeBootRow: LinearLayout? = null
+    private var homeBootText: TextView? = null
+    private var homeBootRetry: View? = null
+    private var homeFavoriteTile: LinearLayout? = null
+    private var refreshFavoriteRows: (() -> Unit)? = null
+    private var speculativeBlockedUntil = 0L
+    private var homeReadyStartedAt: Long? = null
+    private var searchFirstStartedAt: Long? = null
+    private fun canSpeculate(): Boolean {
+        if (!quotaVisible || android.os.SystemClock.elapsedRealtime() < speculativeBlockedUntil) return false
+        return getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice != true
+    }
     private var bootFailed = false
     private var bootRetryAttempt = 0
     private var bootRetryJob: Job? = null
@@ -564,6 +576,7 @@ class MainActivity : EdgeSwipeBackActivity() {
      */
     private fun primeRecommendFromCache() {
         if (recommendItems.isNotEmpty()) return
+        mediaType = prefs.lastRecommendType
         val cached = prefs.loadRecommendCache() ?: return
         mediaType = cached.first
         recommendItems = if (isTvDevice) distinctRecommendations(cached.first, cached.second) else cached.second
@@ -615,6 +628,9 @@ class MainActivity : EdgeSwipeBackActivity() {
         recommendRetryJob?.cancel()
         recommendRetryJob = null
         quotaVisible = false
+        homePrefetchGeneration++
+        homeLastPrefetch = null
+        if (::imageLoader.isInitialized) imageLoader.pauseSpeculation(true)
         stopHomeCoverNetworkWatch()
         quotaHandler.removeCallbacks(quotaTick)
         uiMonitor?.stop()
@@ -634,7 +650,14 @@ class MainActivity : EdgeSwipeBackActivity() {
         super.onResume()
         ChildrenQuota.init(this)
         quotaVisible = true
-        if (currentScreen == "recommend") scheduleRecommendRetry()
+        if (::imageLoader.isInitialized) imageLoader.pauseSpeculation(false)
+        if (currentScreen == "recommend") {
+            scheduleRecommendRetry()
+            homeRecycler?.let { rv ->
+                val lm = rv.layoutManager as? LinearLayoutManager
+                if (lm != null) scheduleHomePosterPrefetch(rv, lm.findLastVisibleItemPosition(), if (isTvDevice) tvHomeLayout().columns else 2)
+            }
+        }
         quotaHandler.removeCallbacks(quotaTick)
         quotaHandler.post(quotaTick)
         if (BuildConfig.TEST_BUILD && prefs.uiStatsEnabled) startUiMonitor()
@@ -663,12 +686,30 @@ class MainActivity : EdgeSwipeBackActivity() {
             api = Api(savedServer).apply { restoreCookie(prefs.cookie) }
             imageLoader.updateApi(api)
             searchCache.clear(); detailCache.clear()
+            cancelJob("recommend")
             recommendItems = emptyList(); recommendRequested = false
             homeFocusedWorkKey = null; homeFocusedTitle = null
-            if (currentScreen == "recommend") showRecommend()
+            mediaType = prefs.lastRecommendType
+            recommendItems = distinctRecommendations(mediaType, prefs.loadRecommendCache(mediaType)?.second.orEmpty())
+            if (currentScreen == "recommend") {
+                showRecommend()
+                autoConnect(silent = true)
+            }
         }
         startHomeCoverNetworkWatch()
         if (currentScreen == "recommend") scheduleHomeMaintenance()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            speculativeBlockedUntil = android.os.SystemClock.elapsedRealtime() + 60_000L
+            homePrefetchGeneration++
+            homeLastPrefetch = null
+            childrenPrefetchJob?.cancel()
+            childrenNearPrefetchJob?.cancel()
+            if (::imageLoader.isInitialized) imageLoader.trimMemoryCache()
+        }
     }
 
     private fun startUiMonitor() {
@@ -892,7 +933,10 @@ class MainActivity : EdgeSwipeBackActivity() {
         if (currentScreen != "recommend") {
             homeMaintenanceJob?.cancel()
             homeHistoryCoverViews.clear()
+            homePrefetchGeneration++
+            homeLastPrefetch = null
         }
+        if (currentScreen != "favorites") refreshFavoriteRows = null
         if (currentScreen != "history") refreshHistoryAfterPlayback = null
         if (currentScreen != "recommend" && currentScreen != "favorites") favoriteCheckJob?.cancel()
         if (currentScreen != "home") hotSearchJob?.cancel()
@@ -1521,6 +1565,7 @@ class MainActivity : EdgeSwipeBackActivity() {
      * 用户立刻看到熟悉的首页，能直接点搜索/设置，连上后海报自动补上。
      */
     private fun showBoot(historyFocusTitle: String? = null) {
+        if (isTvDevice) homeReadyStartedAt = TvPerf.begin(TvPerf.Metric.HOME_READY)
         bootFailed = false
         bootRetryAttempt = 0
         bootRetryJob?.cancel()
@@ -1550,7 +1595,7 @@ class MainActivity : EdgeSwipeBackActivity() {
      *   只把原因写到首页顶部的那行小字上。启动时走这条路。
      */
     private fun autoConnect(silent: Boolean = false) {
-        if (jobOf("connect")?.isCompleted == false) return
+        if (jobOf("status")?.isCompleted == false) return
         val connectionApi = api
         val connectionUrl = prefs.serverUrl
         val connectionPassword = prefs.password
@@ -1560,7 +1605,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             val wasFailed = bootFailed
             bootFailed = false
             bootNotice = if (recommendItems.isEmpty()) "正在加载…" else null
-            if (currentScreen == "recommend" && (oldNotice != bootNotice || wasFailed)) showRecommend()
+            if (currentScreen == "recommend" && (oldNotice != bootNotice || wasFailed)) updateBootNoticeUi()
         }
         runApiK(
             key = "status",
@@ -1598,12 +1643,10 @@ class MainActivity : EdgeSwipeBackActivity() {
                 bootRetryJob?.cancel()
                 bootRetryJob = null
                 recommendRequested = false
-                // 用户可能在连接期间已经点进设置/搜索，别把他拽回首页
                 if (currentScreen == "recommend") {
-                    val hadCache = recommendItems.isNotEmpty()
-                    showRecommend()
-                    // 用缓存垫的首页非空，showRecommend 不会自己再拉一次；这里主动刷新
-                    if (hadCache) loadRecommend()
+                    updateBootNoticeUi()
+                    recommendRequested = true
+                    loadRecommend()
                 }
             },
             quiet = silent,
@@ -1613,12 +1656,12 @@ class MainActivity : EdgeSwipeBackActivity() {
                     // 首屏连接失败通常只是网络或服务器启动稍慢，保持首页安静并在后台重试。
                     bootFailed = false
                     bootNotice = null
-                    if (currentScreen == "recommend") showRecommend()
+                    if (currentScreen == "recommend") updateBootNoticeUi()
                     scheduleBootRetry()
                 } else {
                     bootFailed = true
                     bootNotice = "未连接：${describe(e)}"
-                    if (currentScreen == "recommend") showRecommend()
+                    if (currentScreen == "recommend") updateBootNoticeUi()
                 }
             },
         )
@@ -2637,6 +2680,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             "起播缓冲          " + when (prefs.bufferMode) {
                 0 -> "快速（秒开）"
                 2 -> "稳定（抗卡顿）"
+                3 -> "自动（根据网络）"
                 else -> "均衡"
             },
             "自动跳片头        ${if (prefs.skipIntroEnabled) "开" else "关"}",
@@ -2695,11 +2739,11 @@ class MainActivity : EdgeSwipeBackActivity() {
                     }
                     7 -> chooseOption(
                         "起播缓冲（下次播放生效）",
-                        listOf("快速：最快起播，弱网易卡", "均衡：默认", "稳定：多缓冲一点，抗卡顿"),
+                        listOf("快速：最快起播，弱网易卡", "均衡：默认", "稳定：多缓冲一点，抗卡顿", "自动（根据网络）"),
                         prefs.bufferMode,
                     ) { i ->
                         prefs.bufferMode = i
-                        toast("已设为「${listOf("快速", "均衡", "稳定")[i]}」，下次播放生效")
+                        toast("已设为「${listOf("快速", "均衡", "稳定", "自动")[i]}」，下次播放生效")
                         refresh()
                     }
                     8 -> chooseOption("自动跳片头", listOf("开", "关"),
@@ -4043,6 +4087,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         val source: SourceConfig,
         val result: SearchResult?,
         val direct: Boolean,
+        val elapsedMs: Long,
     )
 
     /** 一批搜索进度：已合并的结果 + 进度计数，用来边搜边显示 */
@@ -4064,6 +4109,7 @@ class MainActivity : EdgeSwipeBackActivity() {
     }
 
     private fun cancelActiveSearch() {
+        searchFirstStartedAt = null
         searchToken++
         searchConnections?.cancel()
         cancelJob("search")
@@ -4796,7 +4842,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             return
         }
         // 全部启用源一起搜索；优先展示已完成源的结果，慢源在后台继续补齐。
-        val sources = if (retryFailed) enabledSources.filter { it.url in searchFailedUrls } else enabledSources
+        val sources = prefs.rankedSearchSources(if (retryFailed) enabledSources.filter { it.url in searchFailedUrls } else enabledSources)
         if (sources.isEmpty()) {
             toast("失败片源已停用")
             return
@@ -4815,6 +4861,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         searchConnections?.cancel()
         val requestConnections = SearchConnections().also { searchConnections = it }
         val token = ++searchToken
+        searchFirstStartedAt = if (isTvDevice) TvPerf.begin(TvPerf.Metric.SEARCH_FIRST_RESULTS) else null
         lastSearchKeyword = kw
         // 搜索词只保存在最近搜索；提交和重新进入搜索页时输入框保持空白。
         prefs.addSearchHistory(kw)
@@ -4838,11 +4885,13 @@ class MainActivity : EdgeSwipeBackActivity() {
         searchResultsEpoch = -1
         // 搜一次要服务端把每个采集站都问一遍，十几秒很正常。
         // 刚搜过的关键词（3 分钟内、源的集合没变）直接复用结果 —— 看完一部点返回再搜同一部是常见动作。
-        val cacheKey = prefs.serverUrl + "|" + kw + "|" + sources.joinToString(",") { it.url }
+        val cacheKey = prefs.serverUrl + "|" + kw + "|" + sources.map { it.url }.sorted().joinToString(",")
         searchCache[cacheKey]?.takeUnless { retryFailed }?.let { (at, items) ->
             if (System.currentTimeMillis() - at < SEARCH_CACHE_MS) {
                 prefs.addSearchHistory(kw)
                 lastResults = items
+                if (items.isNotEmpty()) searchFirstStartedAt?.let { TvPerf.end(TvPerf.Metric.SEARCH_FIRST_RESULTS, it) }
+                searchFirstStartedAt = null
                 searchInProgress = false
                 searchCompletedCount = searchSourceCount
                 if (items.isEmpty() && childrenSearchOrigin != null) showChildrenEmpty(kw, "") else showResults()
@@ -4865,6 +4914,8 @@ class MainActivity : EdgeSwipeBackActivity() {
                 searchCompletedCount = alreadyCompleted + progress.done
                 updateSearchStatus()
                 if (progress.items.isEmpty()) return@launch
+                searchFirstStartedAt?.let { TvPerf.end(TvPerf.Metric.SEARCH_FIRST_RESULTS, it) }
+                searchFirstStartedAt = null
                 val now = android.os.SystemClock.elapsedRealtime()
                 if (now - lastRenderAt < PARTIAL_RENDER_INTERVAL_MS) return@launch
                 lastRenderAt = now
@@ -4895,6 +4946,8 @@ class MainActivity : EdgeSwipeBackActivity() {
             }
         }, { (queriedKeyword, result) ->
             if (token != searchToken) return@runApiK
+            if (result.items.isNotEmpty()) searchFirstStartedAt?.let { TvPerf.end(TvPerf.Metric.SEARCH_FIRST_RESULTS, it) }
+            searchFirstStartedAt = null
             searchInProgress = false
             prefs.addSearchHistory(kw)
             searchRetryKeyword = queriedKeyword
@@ -4949,6 +5002,8 @@ class MainActivity : EdgeSwipeBackActivity() {
     ): SearchResult {
         if (sources.isEmpty()) return SearchResult(emptyList(), 0)
         val total = sources.size
+        val rankServer = prefs.serverUrl
+        val previousAttempts = mutableMapOf<String, Long>()
         val directable = sources.filter { DirectCms.shouldTryDirect(it) }
         val items = ArrayList<SearchItem>()
         var done = 0
@@ -4983,11 +5038,12 @@ class MainActivity : EdgeSwipeBackActivity() {
 
         fun submit(source: SourceConfig, direct: Boolean) {
             val task = Runnable {
+                val started = android.os.SystemClock.elapsedRealtime()
                 val result = runCatching { requests.run {
                     if (direct) SearchResult(DirectCms.search(source, kw), 0)
                     else serverSearch(kw, source)
                 } }.getOrNull()
-                finished.offer(SearchSourceCompletion(source, result, direct))
+                finished.offer(SearchSourceCompletion(source, result, direct, android.os.SystemClock.elapsedRealtime() - started))
             }
             if (direct) directPool.execute(task) else serverPool.execute(task)
         }
@@ -4998,10 +5054,14 @@ class MainActivity : EdgeSwipeBackActivity() {
                 val completion = awaitCompletion() ?: return snapshot()
                 val result = completion.result
                 if (completion.direct && (result == null || result.items.isEmpty())) {
+                    previousAttempts[completion.source.url] = completion.elapsedMs
                     submit(completion.source, direct = false)
                 } else {
                     done++
                     if (result == null || result.failures > 0) failedUrls.add(completion.source.url)
+                    if (shouldContinue()) prefs.recordSearchOutcome(completion.source.url,
+                        result != null && result.failures == 0,
+                        completion.elapsedMs + (previousAttempts.remove(completion.source.url) ?: 0L), rankServer)
                     if (result != null) items.addAll(result.items)
                 }
                 emit()
@@ -5266,30 +5326,29 @@ class MainActivity : EdgeSwipeBackActivity() {
         }
 
         // 收藏：只记「加入时这部剧共几集」，之后集数变多就说明更新了（纯本地比对）
-        val faved = prefs.isFavorite(progressKey)
+        val favoriteCandidate = Favorite(
+            title = progressKey,
+            cover = detail.info.cover.ifEmpty { item.pic },
+            sourceName = item.sourceName, vodId = item.vodId, sourceUrl = item.sourceUrl,
+            episodeCount = detail.episodes.size, checkedAt = System.currentTimeMillis(),
+            year = detail.info.year.ifBlank { item.year }, typeName = item.typeName,
+        )
+        val faved = prefs.favoriteMatch(favoriteCandidate) != null
         col.addView(
             button(if (faved) "✓ 已收藏" else "＋ 加入收藏") {
-                if (prefs.isFavorite(progressKey)) {
-                    prefs.removeFavorite(progressKey)
+                val existing = prefs.favoriteMatch(favoriteCandidate)
+                if (existing != null) {
+                    prefs.removeFavorite(existing)
                     toast("已取消收藏")
                 } else {
-                    prefs.addFavorite(
-                        Favorite(
-                            title = progressKey,
-                            cover = detail.info.cover.ifEmpty { item.pic },
-                            sourceName = item.sourceName,
-                            vodId = item.vodId,
-                            sourceUrl = item.sourceUrl,
-                            episodeCount = detail.episodes.size,
-                            checkedAt = System.currentTimeMillis(),
-                        ),
-                    )
+                    prefs.addFavorite(favoriteCandidate)
                     toast("已加入收藏，有新集会提示")
                 }
-                (findButtonByText(col, "✓ 已收藏") ?: findButtonByText(col, "＋ 加入收藏"))?.let { (it as Button).text = if (prefs.isFavorite(progressKey)) "✓ 已收藏" else "＋ 加入收藏" }
+                (findButtonByText(col, "✓ 已收藏") ?: findButtonByText(col, "＋ 加入收藏"))?.let {
+                    (it as Button).text = if (prefs.favoriteMatch(favoriteCandidate) != null) "✓ 已收藏" else "＋ 加入收藏"
+                }
             },
-            LinearLayout.LayoutParams(dp(200), ViewGroup.LayoutParams.WRAP_CONTENT)
-                .apply { bottomMargin = dp(8) },
+            LinearLayout.LayoutParams(dp(200), ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(8) },
         )
 
         val epGrid = newGrid().apply {
@@ -5558,8 +5617,8 @@ class MainActivity : EdgeSwipeBackActivity() {
             if (channels.isEmpty()) { toast("没有可播放频道，请到设置中的电视直播检查直播源"); return }
             val ordered = sortedLiveChannels(channels)
             val index = defaultLiveChannelIndex(ordered)
-            if (!isCctvOne(ordered[index].name)) toast("列表中未找到 CCTV1，将播放第一个频道")
-            launchLivePlayer(ordered, index)
+            if (!isTvDevice && !isCctvOne(ordered[index].name)) toast("列表中未找到 CCTV1，将播放第一个频道")
+            launchLivePlayer(ordered, index, resumeLast = true)
         }
         if (liveChannelSource == active && liveChannelServer == prefs.serverUrl && liveChannels.isNotEmpty()) {
             scheduleLiveHealth(active, liveChannels)
@@ -5585,8 +5644,9 @@ class MainActivity : EdgeSwipeBackActivity() {
                 .setNegativeButton("关闭", null).show()
         })
     }
-    private fun launchLivePlayer(channels: List<Channel>, index: Int) {
+    private fun launchLivePlayer(channels: List<Channel>, index: Int, resumeLast: Boolean = false) {
         if (channels.isEmpty()) return
+        val historyScope = stableDigest(prefs.serverUrl + "\n" + prefs.activeLiveUrl)
         // Keep large IPTV lists out of Binder's activity transaction size limit.
         runApiK("live-session", "正在打开频道…", {
             val json = org.json.JSONArray()
@@ -5600,6 +5660,8 @@ class MainActivity : EdgeSwipeBackActivity() {
             startActivityForResult(Intent(this, LivePlayerActivity::class.java).apply {
                 putExtra("playlist_file", name)
                 putExtra("channel_index", index)
+                putExtra("resume_last_channel", resumeLast && isTvDevice)
+                putExtra("live_history_scope", historyScope)
             }, REQ_PLAYER)
         })
     }
@@ -6019,20 +6081,21 @@ class MainActivity : EdgeSwipeBackActivity() {
         if (currentScreen == "favorites") rememberNavigationGrid()
         currentScreen = "favorites"
         var restoreGrid: GridView? = null
-        val list = prefs.favorites()
-        val updates = list.count { it.newEpisodes > 0 }
+        refreshFavoriteRows = null
+        var list = prefs.favorites()
+        fun pending(f: Favorite) = prefs.pendingEpisodes(f)
+        fun countTitle(): String {
+            val updates = list.count { pending(it) > 0 }
+            return if (updates > 0) "收藏 · ${list.size} 部（$updates 部有新集）" else "收藏 · ${list.size} 部"
+        }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pagePad(40), dp(20), pagePad(40), dp(16))
         }
         col.addView(topBar())
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        bar.addView(
-            titleText(
-                if (updates > 0) "收藏 · ${list.size} 部（$updates 部有新集）" else "收藏 · ${list.size} 部",
-                18f,
-            ),
-        )
+        val countLabel = titleText(countTitle(), 18f)
+        bar.addView(countLabel)
         bar.addView(button("返回推荐") { showRecommend() })
         if (list.isNotEmpty()) {
             bar.addView(button("检查更新") { checkFavoritesUpdate(force = true) })
@@ -6052,7 +6115,8 @@ class MainActivity : EdgeSwipeBackActivity() {
             grid.adapter = object : BaseAdapter() {
                 override fun getCount() = list.size
                 override fun getItem(position: Int): Any = list[position]
-                override fun getItemId(position: Int) = position.toLong()
+                override fun hasStableIds() = true
+                override fun getItemId(position: Int) = stableDigest(favoriteIdentity(list[position])).take(15).toLong(16)
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                     val cell = (convertView as? LinearLayout) ?: LinearLayout(this@MainActivity).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -6089,14 +6153,15 @@ class MainActivity : EdgeSwipeBackActivity() {
                     val info = cell.getChildAt(1) as LinearLayout
                     (info.getChildAt(0) as TextView).text = f.title
                     val status = info.getChildAt(1) as TextView
+                    val awaiting = pending(f)
                     status.text = when {
-                        f.newEpisodes > 0 -> "更新至 ${f.episodeCount} 集 · 新增 ${f.newEpisodes} 集"
+                        awaiting > 0 -> "更新至 ${f.episodeCount} 集 · 待看 $awaiting 集"
                         f.episodeCount > 0 -> "共 ${f.episodeCount} 集 · 暂无更新"
                         else -> "集数未知"
                     }
                     // 有新集用告警色，其余保持灰色：一眼能从列表里挑出该看哪部
                     status.setTextColor(
-                        if (f.newEpisodes > 0) 0xFFEF9F27.toInt() else 0xFF94A3B8.toInt(),
+                        if (awaiting > 0) 0xFFEF9F27.toInt() else 0xFF94A3B8.toInt(),
                     )
                     (info.getChildAt(2) as TextView).text =
                         f.sourceName.ifEmpty { "未知来源" } + " · " + relativeTime(f.checkedAt)
@@ -6116,8 +6181,8 @@ class MainActivity : EdgeSwipeBackActivity() {
                         vodId = f.vodId,
                         name = f.title,
                         pic = f.cover,
-                        typeName = "",
-                        year = "",
+                        typeName = f.typeName,
+                        year = f.year,
                         remarks = "",
                         sourceUrl = f.sourceUrl,
                     ),
@@ -6125,18 +6190,31 @@ class MainActivity : EdgeSwipeBackActivity() {
             }
             grid.setOnItemLongClickListener { _, _, pos, _ ->
                 val f = list.getOrNull(pos) ?: return@setOnItemLongClickListener true
-                AlertDialog.Builder(this)
-                    .setTitle("取消收藏？")
-                    .setMessage("《${f.title}》将从收藏列表移除，观看记录不受影响。")
-                    .setPositiveButton("取消收藏") {
-                            _, _ ->
-                        prefs.removeFavorite(f.title)
-                        toast("已取消收藏")
-                        showFavorites()
-                    }
-                    .setNegativeButton("算了", null)
-                    .show()
+                val last = prefs.history().firstOrNull { favoriteHistoryMatch(f, it) }
+                fun remove() {
+                    AlertDialog.Builder(this).setTitle("取消收藏？")
+                        .setMessage("《${f.title}》将从收藏列表移除，观看记录不受影响。")
+                        .setPositiveButton("取消收藏") { _, _ ->
+                            prefs.removeFavorite(f)
+                            toast("已取消收藏")
+                            showFavorites()
+                        }.setNegativeButton("算了", null).show()
+                }
+                if (last == null) remove() else AlertDialog.Builder(this).setTitle(f.title)
+                    .setItems(arrayOf("继续观看", "取消收藏")) { _, which ->
+                        if (which == 0) playFromHistory(last) else remove()
+                    }.setNegativeButton("关闭", null).show()
                 true
+            }
+            refreshFavoriteRows = {
+                if (currentScreen == "favorites" && grid.isAttachedToWindow) {
+                    val selected = list.getOrNull(grid.selectedItemPosition)?.let(::favoriteIdentity)
+                    list = prefs.favorites()
+                    countLabel.text = countTitle()
+                    (grid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                    val next = list.indexOfFirst { favoriteIdentity(it) == selected }
+                    if (next >= 0 && grid.hasFocus()) grid.setSelection(next)
+                }
             }
             col.addView(
                 grid,
@@ -6144,7 +6222,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             )
         }
         setScreen(col)
-        restoreGrid?.let { grid -> trackNavigationGrid(grid) { list.map { it.title } } }
+        restoreGrid?.let { grid -> trackNavigationGrid(grid) { list.map(::favoriteIdentity) } }
         col.post { col.findFocus() ?: col.requestFocus() }
     }
 
@@ -6179,25 +6257,31 @@ class MainActivity : EdgeSwipeBackActivity() {
                     runCatching {
                         val sources = prefs.sources().filter { it.enabled }
                         if (sources.isEmpty()) return@runCatching 0
-                        val src = sources.firstOrNull { it.url == f.sourceUrl } ?: sources.first()
-                        var detail = runCatching { api.detail(f.vodId, src) }.getOrNull()
+                        val src = sources.firstOrNull { it.url == f.sourceUrl }
+                        var detail = src?.let { runCatching { api.detail(f.vodId, it) }.getOrNull() }
+                            ?.takeIf { favoriteDetailMatches(f, it.info.title, it.info.year) }
                         // 原条目可能下架了：按片名重搜一次再取详情
                         if (detail == null || detail.episodes.isEmpty()) {
                             val hit = runCatching {
                                 api.search(f.title, sources).items
-                                    .firstOrNull { it.name.trim() == f.title }
+                                    .firstOrNull { it.name.trim() == f.title && (
+                                        (it.sourceUrl == f.sourceUrl && it.vodId == f.vodId) ||
+                                            (f.year.isNotBlank() && f.typeName.isNotBlank() && it.year == f.year && it.typeName == f.typeName)
+                                    ) }
                             }.getOrNull()
                             if (hit != null) {
-                                val src2 = sources.firstOrNull { it.url == hit.sourceUrl } ?: src
-                                detail = runCatching { api.detail(hit.vodId, src2) }.getOrNull()
+                                val src2 = sources.firstOrNull { it.url == hit.sourceUrl }
+                                detail = src2?.let { runCatching { api.detail(hit.vodId, it) }.getOrNull() }
+                                    ?.takeIf { favoriteDetailMatches(f, it.info.title.ifBlank { hit.name }, it.info.year.ifBlank { hit.year }) }
                             }
                         }
                         detail?.episodes?.size ?: 0
                     }.getOrDefault(0)
                 }
                 if (count > 0) {
-                    prefs.markFavoriteChecked(f.title, count)
-                    if (currentScreen == "favorites") showFavorites()
+                    prefs.markFavoriteChecked(f, count)
+                    if (currentScreen == "favorites") refreshFavoriteRows?.invoke()
+                    if (currentScreen == "recommend") refreshHomeFavoriteBadge()
                 }
                 delay(250)
             }
@@ -6762,7 +6846,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         "fav" -> {
             // 有更新时在标签上带一句，用户不用进页面才知道有新集
             val updates = prefs.favoriteUpdateCount()
-            homeTile("fav", if (updates > 0) "收藏·$updates" else "收藏") { showFavorites() }
+            homeTile("fav", if (updates > 0) "收藏·$updates" else "收藏") { showFavorites() }.also { homeFavoriteTile = it }
         }
         "sources" -> homeTile("sources", "片源") { showSources() }
         "setup" -> homeTile("setup", "设置") { showSetup() }
@@ -7329,7 +7413,7 @@ class MainActivity : EdgeSwipeBackActivity() {
     }
 
     private fun prefetchChildrenCovers(width: Int, height: Int) {
-        if (childrenPreloadedSignature == childrenCoverSignature) return
+        if (!canSpeculate() || childrenPreloadedSignature == childrenCoverSignature) return
         childrenPreloadedSignature = childrenCoverSignature
         childrenLastPreloadAt = android.os.SystemClock.elapsedRealtime()
         val signature = childrenCoverSignature
@@ -7342,7 +7426,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             val nearby = ChildrenCatalog.sections.indices.flatMap { childrenDailyPicks(it, if (isTvDevice) 3 else 2) } +
                 ChildrenCatalog.sections.flatMap { it.titles.take(if (isTvDevice) 4 else 3) }
             for (batch in nearby.distinct().chunked(2)) {
-                if (signature != childrenCoverSignature) break
+                if (!canSpeculate() || signature != childrenCoverSignature) break
                 batch.map { title -> async {
                     val cover = childrenCovers[title]
                     if (cover != null) {
@@ -7445,8 +7529,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         }
         var firstCard: View? = null
         val focusViews = mutableMapOf<String, View>()
-        val catalogTitles = ChildrenCatalog.preloadOrder().map(::normalizeSeries).toSet()
-        val recentChildren = prefs.history().filter { normalizeSeries(it.seriesTitle.ifEmpty { historyTitle(it) }) in catalogTitles }.take(3)
+        val recentChildren = prefs.history().filter { ChildrenQuota.isChild(this, it.seriesTitle.ifEmpty { historyTitle(it) }) }.take(3)
         if (recentChildren.isNotEmpty()) {
             col.addView(titleText("继续看", if (isTvDevice) 22f else 18f).apply {
                 if (isTvDevice) { setTypeface(null, Typeface.BOLD); setPadding(dp(2), dp(6), 0, dp(5)) }
@@ -7570,7 +7653,10 @@ class MainActivity : EdgeSwipeBackActivity() {
                         }
                         row.addView(card, LinearLayout.LayoutParams(width, -2).apply { rightMargin = dp(8) })
                         if (firstCard == null) firstCard = card
-                        if (isTvDevice && childrenOverviewFocusSection == index && childrenOverviewFocus == title) card.post { if (currentScreen == "children") card.requestFocus() }
+                        if (isTvDevice && childrenOverviewFocusSection == index && childrenOverviewFocus == title) card.post {
+                            if (currentScreen == "children" && card.isAttachedToWindow &&
+                                (currentFocus == null || currentFocus === quotaLabelView)) card.requestFocus()
+                        }
                     }
                 }
                 addMore()
@@ -7739,7 +7825,7 @@ class MainActivity : EdgeSwipeBackActivity() {
                 childrenNearPrefetchJob?.cancel()
                 childrenNearPrefetchJob = scope.launch {
                     delay(250)
-                    if (currentScreen != "children_more" || childrenMoreGrid !== grid) return@launch
+                    if (!canSpeculate() || currentScreen != "children_more" || childrenMoreGrid !== grid) return@launch
                     for (batch in next.chunked(2)) {
                         if (currentScreen != "children_more") break
                         batch.map { title -> async { queueChildrenCover(title, width, height)?.join() } }.awaitAll()
@@ -7853,6 +7939,26 @@ class MainActivity : EdgeSwipeBackActivity() {
         parent.addView(feature, LinearLayout.LayoutParams(-1, height).apply { topMargin = dp(if (isTvDevice) 14 else 8); bottomMargin = dp(4) })
     }
 
+    private fun updateBootNoticeUi() {
+        val row = homeBootRow ?: return
+        val notice = bootNotice
+        homeBootText?.apply {
+            text = notice.orEmpty()
+            setTextColor(if (bootFailed) 0xFFFCA5A5.toInt() else BRIGHTER_TEXT)
+        }
+        homeBootRetry?.visibility = if (bootFailed) View.VISIBLE else View.GONE
+        row.visibility = if (notice == null && !bootFailed) View.GONE else View.VISIBLE
+        homeLoadingHint?.visibility = if (notice == null && recommendItems.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun refreshHomeFavoriteBadge() {
+        val tile = homeFavoriteTile?.takeIf { it.isAttachedToWindow } ?: return
+        val count = prefs.favoriteUpdateCount()
+        val label = if (count > 0) "收藏·$count" else "收藏"
+        (tile.getChildAt(1) as? TextView)?.text = label
+        tile.contentDescription = label
+    }
+
     private fun compactTvHomeButton(button: Button) {
         val fontScale = resources.configuration.fontScale.coerceIn(1f, 1.5f)
         val buttonHeight = dp((40 * fontScale).toInt())
@@ -7895,22 +8001,19 @@ class MainActivity : EdgeSwipeBackActivity() {
         homeHistoryFirst = null
         homeFeatureEntry = null
         // 启动阶段的状态行：非模态，不挡任何操作，连上后自动消失
-        bootNotice?.let { notice ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(4), 0, 0)
-            }
-            row.addView(
-                hintText(notice).apply {
-                    setTextColor(if (bootFailed) 0xFFFCA5A5.toInt() else 0xFF94A3B8.toInt())
-                    setPadding(0, 0, dp(12), dp(6))
-                },
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-            )
-            if (bootFailed) row.addView(button("重新连接") { autoConnect(silent = true) })
-            col.addView(row)
+        val bootRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
+        val bootText = hintText("").apply { setPadding(0, 0, dp(12), dp(6)) }
+        val bootRetry = button("重新连接") { autoConnect(silent = true) }
+        bootRow.addView(bootText, LinearLayout.LayoutParams(0, -2, 1f))
+        bootRow.addView(bootRetry)
+        col.addView(bootRow)
+        homeBootRow = bootRow
+        homeBootText = bootText
+        homeBootRetry = bootRetry
+        updateBootNoticeUi()
 
         // 入口顺序与显隐取自「设置 → 首页按钮排序」，不再是写死的六个
         val visibleIds = run {
@@ -7920,6 +8023,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             val shown = order.filterNot { hidden.contains(it) }
             if (shown.isEmpty()) HomeBar.DEFAULT else shown
         }
+        homeFavoriteTile = null
         val tiles = visibleIds.map { id -> homeTileFor(id) }
         homeBar = null
         homeBarRows.clear()
@@ -8018,28 +8122,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         }) {
             val order = listOf("", "最新", "热门", "高分")
             val next = order[(order.indexOf(prefs.recommendTag).let { if (it < 0) 0 else it } + 1) % order.size]
-            prefs.recommendTag = next
-            if (isTvDevice) {
-                homeFocusedWorkKey = null; homeFocusedTitle = null
-                homeTagFilterPending = true
-                (homeFilterRow?.let { it.getChildAt(it.childCount - 1) } as? TextView)?.let { label ->
-                    label.text = label.text.toString().substringBefore(':').substringBefore('\uFF1A') + "\uFF1A" +
-                        (if (next.isEmpty()) "\u6DF7\u5408" else next)
-                }
-            }
-            noMoreRecommend = false
-            isLoadingMore = false
-            lastVisibleIndex = 0
-            homeScrollY = 0
-            homeRvPosition = -1
-            pendingGridSelection = -1
-            toast("榜单：" + when (next) {
-                "最新" -> "只看最新"
-                "热门" -> "只看热门"
-                "高分" -> "只看豆瓣高分"
-                else -> "最新 + 热门混合"
-            })
-            loadRecommend()
+            switchRecommend(mediaType, next, 2)
         })
         if (isTvDevice) {
             // One compact horizontal band with centered title and filters; retain a flexible title width.
@@ -8051,10 +8134,11 @@ class MainActivity : EdgeSwipeBackActivity() {
         col.addView(titleRow)
         homeFilterRow = titleRow
         homeLoadingHint = null
-        if (recommendItems.isEmpty() && bootNotice == null) {
+        if (recommendItems.isEmpty()) {
             val hint = hintText("正在整理最新热门推荐…")
             col.addView(hint)
             homeLoadingHint = hint
+            hint.visibility = if (bootNotice == null) View.VISIBLE else View.GONE
         }
 
         showRecommendFeed(col, historyFocusTitle)
@@ -8141,6 +8225,12 @@ class MainActivity : EdgeSwipeBackActivity() {
             val lm = rv.layoutManager as? LinearLayoutManager ?: return@addOnLayoutChangeListener
             scheduleHomePosterPrefetch(rv, lm.findLastVisibleItemPosition(), columns)
         }
+        if (isTvDevice) rv.postOnAnimation {
+            if (currentScreen == "recommend" && rv.isAttachedToWindow) {
+                homeReadyStartedAt?.let { TvPerf.end(TvPerf.Metric.HOME_READY, it) }
+                homeReadyStartedAt = null
+            }
+        }
         setScreen(rv, focusFirst = restorePosition <= 0 && restoreOffset == 0 && !(isTvDevice && restoreTitlePosition > 0))
         if ((restorePosition >= 0 && (restorePosition > 0 || restoreOffset != 0)) || (isTvDevice && restoreTitlePosition > 0)) {
             suppressAutoLoad = true
@@ -8218,46 +8308,38 @@ class MainActivity : EdgeSwipeBackActivity() {
      * 请求走独立的 "mediaswitch" 槽位，避免和首页「加载更多」互相取消（同槽位会互相顶掉）。
      */
     private fun applyMediaType(type: String, label: String) {
-        if (type == mediaType && currentScreen == "recommend" && recommendItems.isNotEmpty()) {
-            toast("当前就是「$label」，已经是最新推荐")
-            return
+        if (type == mediaType && currentScreen == "recommend" && recommendItems.isNotEmpty()) return
+        switchRecommend(type, prefs.recommendTag, 1)
+    }
+
+    private fun switchRecommend(type: String, tag: String, focusControl: Int) {
+        cancelJob("recommend")
+        cancelJob("mediaswitch")
+        recommendRetryJob?.cancel()
+        recommendRetryJob = null
+        recommendRetry = null
+        recommendRetryAttempts = 0
+        mediaType = type
+        prefs.lastRecommendType = type
+        prefs.recommendTag = tag
+        homeTagFilterPending = false
+        homeFocusedWorkKey = null; homeFocusedTitle = null
+        recommendItems = distinctRecommendations(type, prefs.loadRecommendCache(type, tag)?.second.orEmpty())
+        recommendPage = 0
+        recommendRequested = true
+        noMoreRecommend = false
+        isLoadingMore = false
+        lastVisibleIndex = 0
+        homeScrollY = 0
+        homeRvPosition = 0
+        homeRvOffset = 0
+        pendingGridSelection = -1
+        showRecommend()
+        if (isTvDevice) {
+            val control = homeFilterRow?.getChildAt(focusControl)
+            control?.post { if (currentScreen == "recommend" && control.isAttachedToWindow) control.requestFocus() }
         }
-        toast("正在切换到「$label」…")
-        runApiK("mediaswitch", null, {
-            val latest = async(Dispatchers.IO) {
-                runCatching { api.douban(type, "最新", 0, 8) }.getOrDefault(emptyList())
-            }
-            val popular = async(Dispatchers.IO) {
-                runCatching { api.douban(type, "热门", 0, 8) }.getOrDefault(emptyList())
-            }
-            distinctRecommendations(type, latest.await() + popular.await())
-        }, { items ->
-            if (items.isEmpty()) {
-                toast("「$label」暂时没有推荐，保持原来的列表")
-                return@runApiK
-            }
-            // 数据到手才换：分类、列表、分页状态一起切
-            recommendRetryJob?.cancel()
-            recommendRetryJob = null
-            recommendRetry = null
-            recommendRetryAttempts = 0
-            mediaType = type
-            homeTagFilterPending = false
-            homeFocusedWorkKey = null; homeFocusedTitle = null
-            recommendItems = items
-            recommendPage = 0
-            recommendRequested = true
-            noMoreRecommend = false
-            isLoadingMore = false
-            lastVisibleIndex = 0        // 换分类等于换了一份列表，不能沿用上一份的滚动位置
-            homeScrollY = 0
-            homeRvPosition = -1
-            pendingGridSelection = -1
-            showRecommend()
-            toast("已切换到「$label」")
-        }, quiet = true, onError = { e ->
-            toast("切换到「$label」失败：" + describe(e))
-        })
+        loadRecommend()
     }
 
     private var recommendRetry: (() -> Unit)? = null
@@ -8291,6 +8373,8 @@ class MainActivity : EdgeSwipeBackActivity() {
         // 这时这份结果已经过期，直接丢掉，否则会把「电影」的一页追加到「剧集」列表后面。
         val loadingType = mediaType
         val loadingTag = prefs.recommendTag
+        val loadingApi = api
+        val loadingServer = prefs.serverUrl
         // 翻页不要提示：以前滚到底部会弹一个「加载更多…」对话框，非常吵。
         // 首屏加载也有页面内的「正在整理最新热播剧集…」兜着，同样不需要胶囊。
         runApiK("recommend", null, {
@@ -8299,7 +8383,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             val specs = if (tag.isEmpty()) listOf("最新" to 8, "热门" to 8) else listOf(tag to 16)
             val results = specs.map { (t, n) ->
                 async(Dispatchers.IO) {
-                    try { Result.success(api.douban(loadingType, t, page * n, n)) }
+                    try { Result.success(loadingApi.douban(loadingType, t, page * n, n)) }
                     catch (e: kotlinx.coroutines.CancellationException) { throw e }
                     catch (e: Exception) { Result.failure(e) }
                 }
@@ -8308,8 +8392,8 @@ class MainActivity : EdgeSwipeBackActivity() {
             if (available.isEmpty() && results.any { it.isFailure }) throw results.first { it.isFailure }.exceptionOrNull()!!
             available to results.any { it.isFailure }
         }, { (items, partialFailure) ->
+            if (loadingType != mediaType || loadingTag != prefs.recommendTag || loadingServer != prefs.serverUrl || loadingApi !== api) return@runApiK
             isLoadingMore = false
-            if (loadingType != mediaType || loadingTag != prefs.recommendTag) return@runApiK
             if (items.isEmpty()) {
                 if (more) {
                     noMoreRecommend = true
@@ -8332,7 +8416,8 @@ class MainActivity : EdgeSwipeBackActivity() {
                 recommendItems = updated
                 recommendPage = page
                 // 落盘：下次冷启动先用这份渲染
-                prefs.saveRecommendCache(mediaType, recommendItems)
+                prefs.saveRecommendCache(mediaType, recommendItems, loadingTag)
+                if (currentScreen != "recommend") return@runApiK
                 if (isTvDevice) {
                     if (currentScreen != "recommend") return@runApiK
                     val rv = homeRecycler
@@ -8375,7 +8460,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             }
         }, quiet = true, onError = {
             isLoadingMore = false
-            if (loadingType == mediaType && loadingTag == prefs.recommendTag) {
+            if (loadingType == mediaType && loadingTag == prefs.recommendTag && loadingServer == prefs.serverUrl && loadingApi === api) {
                 queueRecommendRetry(more)
             }
         })
@@ -8435,7 +8520,7 @@ class MainActivity : EdgeSwipeBackActivity() {
 
     /** Preload only the next row, after visible requests have had a chance to start. */
     private fun scheduleHomePosterPrefetch(rv: RecyclerView, lastVisible: Int, columns: Int) {
-        if (lastVisible < 0) return
+        if (lastVisible < 0 || !canSpeculate()) return
         if (isTvDevice) {
             val signature = Triple(lastVisible, columns, recommendItems.size)
             if (signature == homeLastPrefetch) return
@@ -8443,7 +8528,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         }
         val generation = ++homePrefetchGeneration
         rv.postDelayed({
-            if (!rv.isAttachedToWindow || currentScreen != "recommend" || generation != homePrefetchGeneration) return@postDelayed
+            if (!canSpeculate() || !rv.isAttachedToWindow || currentScreen != "recommend" || generation != homePrefetchGeneration) return@postDelayed
             val metrics = recommendCellMetrics()
             // Position zero is the full-width header, so lastVisible is the next item index.
             val rows = if (isTvDevice && getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == false) {
@@ -8452,7 +8537,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             for (index in tvHomePrefetchIndices(lastVisible, recommendItems.size, columns, rows)) {
                 val item = recommendItems[index]
                 imageLoader.load(item.cover, metrics[0], metrics[1], background = true,
-                    needed = { rv.isAttachedToWindow && currentScreen == "recommend" && generation == homePrefetchGeneration }) { }
+                    needed = { quotaVisible && rv.isAttachedToWindow && currentScreen == "recommend" && generation == homePrefetchGeneration }) { }
             }
         }, 250)
     }

@@ -25,6 +25,7 @@ internal object ChildrenQuota {
     private var player: ExoPlayer? = null
     private var childPlayback = false
     private var playbackTitle = ""
+    private var attachedTitle = ""
     private val dailyDetails = linkedMapOf<String, Long>()
     private var wasActive = false
     private var warnedDay = ""
@@ -97,22 +98,34 @@ internal object ChildrenQuota {
     }
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) { settle(); if (!isPlaying) persistUsage(true); enforce() }
+        // Media keys, notifications and source retries can request play while still buffering.
+        // Pause the request, not just isPlaying, so an exhausted child cannot resume briefly.
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            settle()
+            if (!playWhenReady) persistUsage(true)
+            enforce()
+        }
     }
     fun attach(context: Context, target: ExoPlayer, child: Boolean, title: String) {
         init(context); settle()
         player?.removeListener(listener)
         player = target; childPlayback = child
-        playbackTitle = if (child) seriesNameOf(title).trim().ifBlank { "未命名作品" } else ""
+        attachedTitle = seriesNameOf(title).trim()
+        playbackTitle = if (child) attachedTitle.ifBlank { "未命名作品" } else ""
         target.addListener(listener)
         wasActive = active(); enforce()
     }
     fun detach(target: ExoPlayer?) {
         if (player !== target) return
-        settle(); persistUsage(true); player?.removeListener(listener); player = null; childPlayback = false; playbackTitle = ""; wasActive = active()
+        settle(); persistUsage(true); player?.removeListener(listener); player = null; childPlayback = false; playbackTitle = ""; attachedTitle = ""; wasActive = active()
+    }
+    fun canPlay(context: Context, target: ExoPlayer): Boolean {
+        init(context)
+        return !quotaBlocksPlay(player === target && childPlayback, remaining())
     }
     private fun enforce() {
-        val target = player
-        if (childPlayback && remaining() <= 0 && target?.isPlaying == true) {
+        val target = player ?: return
+        if (quotaBlocksPlay(childPlayback, remaining()) && target.playWhenReady) {
             target.pause()
             if (BackgroundPlayback.player === target) BackgroundPlayback.persist(app)
         }
@@ -120,12 +133,12 @@ internal object ChildrenQuota {
     fun dailyMinutes(context: Context): Int { init(context); return store.getInt("limit", 15) }
     fun remaining(): Long {
         settle()
-        return ((store.getInt("limit", 15) + store.getInt("bonus", 0)) * 60_000L - used).coerceAtLeast(0L)
+        return ((store.getInt("limit", 15).toLong() + store.getInt("bonus", 0)) * 60_000L - used).coerceAtLeast(0L)
     }
     fun remaining(context: Context): Long { init(context); return remaining() }
     fun label(context: Context): String {
         val left = remaining(context)
-        return if (left <= 0) "今日已用完" else "今日剩余 ${(left + 59_999) / 60_000} 分钟"
+        return quotaRemainingLabel(left, isTv(context))
     }
     fun isChild(context: Context, title: String): Boolean {
         init(context)
@@ -137,22 +150,63 @@ internal object ChildrenQuota {
         val key = childQuotaKey(title)
         if (key.isEmpty() || isBuiltIn(title)) return
         val titles = store.getStringSet("titles", emptySet()).orEmpty().toMutableSet()
-        if (titles.add(key)) store.edit().putStringSet("titles", titles).apply()
+        if (titles.add(key)) {
+            store.edit().putStringSet("titles", titles).apply()
+            // A parent may mark the currently playing work while the player is detached
+            // in the background. Start charging from this instant, not from its earlier
+            // unregulated playback, and retain child protection for this session.
+            if (player != null && !childPlayback && matchesChildQuotaTitle(attachedTitle, titles)) {
+                settle()
+                childPlayback = true
+                playbackTitle = attachedTitle.ifBlank { "未命名作品" }
+                wasActive = active()
+                enforce()
+            }
+        }
+    }
+    private fun isTv(context: Context): Boolean =
+        context.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_TYPE_MASK ==
+            android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ||
+            context.packageManager.hasSystemFeature("android.software.leanback")
+
+    private data class Palette(
+        val surface: Int, val panel: Int, val button: Int, val focused: Int,
+        val ink: Int, val muted: Int, val border: Int, val focus: Int,
+        val primary: Int, val warning: Int, val danger: Int
+    )
+    private fun palette(activity: Activity) = if (isTv(activity))
+        Palette(0xFF17313A.toInt(), 0xFF25434E.toInt(), 0xFF294954.toInt(), 0xFF375C65.toInt(),
+            0xFFF5F4E8.toInt(), 0xFFC2D5D7.toInt(), 0xFF41616E.toInt(), 0xFFE9D89F.toInt(),
+            0xFF216459.toInt(), 0xFF5A4832.toInt(), 0xFFFFB1A3.toInt())
+    else Palette(0xFFFFFDF6.toInt(), 0xFFFFFFFF.toInt(), 0xFFE6F2EA.toInt(), 0xFFC5E9D7.toInt(),
+            0xFF173B35.toInt(), 0xFF40645A.toInt(), 0xFFDFE8E2.toInt(), 0xFF0F766E.toInt(),
+            0xFF0F766E.toInt(), 0xFFFFE8CE.toInt(), 0xFFAE3B32.toInt())
+    private fun builder(activity: Activity): AlertDialog.Builder =
+        AlertDialog.Builder(android.view.ContextThemeWrapper(activity,
+            if (isTv(activity)) android.R.style.Theme_Material_Dialog_Alert
+            else android.R.style.Theme_Material_Light_Dialog_Alert))
+    private fun restoreFocus(activity: Activity, original: android.view.View?) {
+        if (!isTv(activity)) return
+        activity.window.decorView.post {
+            if (!activity.isFinishing && !activity.isDestroyed && original?.isAttachedToWindow == true &&
+                original.isShown && original.isFocusable) original.requestFocus()
+        }
     }
     private fun panelTitle(activity: Activity, title: String): android.view.View {
         fun dp(n: Int) = (n * activity.resources.displayMetrics.density).toInt()
+        val colors = palette(activity)
         return android.widget.LinearLayout(activity).apply {
             gravity = android.view.Gravity.CENTER_VERTICAL
             setPadding(dp(18), dp(16), dp(18), dp(10))
             addView(ChildrenArtworkView(activity).apply {
                 background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(0xFFD9F1E7.toInt()); cornerRadius = dp(12).toFloat()
+                    setColor(colors.panel); cornerRadius = dp(12).toFloat()
                 }
                 clipToOutline = true
                 importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }, android.widget.LinearLayout.LayoutParams(dp(72), dp(58)))
             addView(android.widget.TextView(activity).apply {
-                text = title; textSize = 20f; setTextColor(0xFF173B35.toInt())
+                text = title; textSize = if (isTv(activity)) 22f else 20f; setTextColor(colors.ink)
                 setTypeface(null, android.graphics.Typeface.BOLD)
                 setPadding(dp(12), 0, 0, 0)
             }, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
@@ -160,46 +214,52 @@ internal object ChildrenQuota {
     }
     private fun stylePanel(activity: Activity, dialog: AlertDialog) {
         val density = activity.resources.displayMetrics.density
+        val colors = palette(activity)
         dialog.window?.setBackgroundDrawable(android.graphics.drawable.GradientDrawable().apply {
-            setColor(0xFFFFFDF6.toInt()); cornerRadius = 22 * density
-            setStroke((density * 1).toInt().coerceAtLeast(1), 0xFFDFE8E2.toInt())
+            setColor(colors.surface); cornerRadius = 22 * density
+            setStroke((density * 1).toInt().coerceAtLeast(1), colors.border)
         })
         val available = activity.resources.displayMetrics.widthPixels
-        dialog.window?.setLayout(minOf((480 * density).toInt(), (available * .94f).toInt()), -2)
+        dialog.window?.setLayout(minOf(((if (isTv(activity)) 540 else 480) * density).toInt(), (available * .94f).toInt()), -2)
         listOf(AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE).forEach { which ->
-            dialog.getButton(which)?.setTextColor(0xFF0F766E.toInt())
+            dialog.getButton(which)?.setTextColor(colors.focus)
         }
     }
 
     private fun numberPanel(
         activity: Activity, title: String, explanation: String, maxDigits: Int,
         preview: (String) -> String = { "" },
-        validate: (Int?) -> String?, accepted: (Int) -> Unit,
+        validate: (Int?) -> String?, accepted: (Int) -> Unit, cancelled: () -> Unit = {},
     ) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val colors = palette(activity)
+        val tv = isTv(activity)
         fun dp(value: Int) = (value * activity.resources.displayMetrics.density).toInt()
         val content = android.widget.LinearLayout(activity).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(dp(16), dp(6), dp(16), dp(8))
         }
-        content.addView(android.widget.TextView(activity).apply { text = explanation; textSize = 15f; setTextColor(0xFF40645A.toInt()) })
+        content.addView(android.widget.TextView(activity).apply { text = explanation; textSize = if (tv) 17f else 15f; setTextColor(colors.muted) })
         val display = android.widget.TextView(activity).apply {
             textSize = 28f; gravity = android.view.Gravity.CENTER
-            setTextColor(0xFF173B35.toInt())
+            setTextColor(colors.ink)
             background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(0xFFE5F3ED.toInt()); cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), 0xFFBDDCCD.toInt())
+                setColor(colors.panel); cornerRadius = dp(14).toFloat()
+                setStroke(dp(1), colors.border)
             }
             setPadding(0, dp(8), 0, dp(8)); contentDescription = "尚未输入数字"
         }
         content.addView(display)
-        val detail = android.widget.TextView(activity).apply { textSize = 14f; minLines = 2; setTextColor(0xFF40645A.toInt()); setPadding(0, dp(6), 0, 0) }
+        val detail = android.widget.TextView(activity).apply { textSize = if (tv) 16f else 14f; minLines = 2; setTextColor(colors.muted); setPadding(0, dp(6), 0, 0) }
         content.addView(detail)
-        val error = android.widget.TextView(activity).apply { setTextColor(0xFFAE3B32.toInt()); minLines = 1 }
+        val error = android.widget.TextView(activity).apply { setTextColor(colors.danger); minLines = 1 }
         content.addView(error)
-        val dialog = AlertDialog.Builder(android.view.ContextThemeWrapper(activity, android.R.style.Theme_Material_Light_Dialog_Alert)).setCustomTitle(panelTitle(activity, title))
+        val dialog = builder(activity).setCustomTitle(panelTitle(activity, title))
             .setView(android.widget.ScrollView(activity).apply { addView(content) })
             .setNegativeButton("取消", null).create()
         var input = ""
+        var submitted = false
+        dialog.setOnDismissListener { if (!submitted) cancelled() }
         fun refresh() {
             display.text = input.ifEmpty { "—" }
             display.contentDescription = "已输入：${input.ifEmpty { "空" }}"
@@ -212,9 +272,11 @@ internal object ChildrenQuota {
             refresh()
         }
         fun submit() {
+            if (submitted) return
             val number = input.toIntOrNull()
             val message = validate(number)
             if (message != null) { error.text = message; return }
+            submitted = true
             dialog.dismiss()
             accepted(number!!)
         }
@@ -224,18 +286,18 @@ internal object ChildrenQuota {
             val row = android.widget.LinearLayout(activity)
             keys.forEach { key ->
                 val button = android.widget.Button(activity).apply {
-                    text = key; textSize = 18f
+                    text = key; textSize = if (tv) 20f else 18f
                     isAllCaps = false
                     background = android.graphics.drawable.StateListDrawable().apply {
                         fun shape(color: Int, focused: Boolean = false) = android.graphics.drawable.GradientDrawable().apply {
                             setColor(color); cornerRadius = dp(12).toFloat()
-                            setStroke(dp(if (focused) 3 else 1), if (focused) 0xFF0F766E.toInt() else 0xFFDFE8E2.toInt())
+                            setStroke(dp(if (focused) 3 else 1), if (focused) colors.focus else colors.border)
                         }
-                        addState(intArrayOf(android.R.attr.state_focused), shape(if (key == "确认") 0xFF155C53.toInt() else 0xFFC5E9D7.toInt(), true))
-                        addState(intArrayOf(android.R.attr.state_pressed), shape(if (key == "确认") 0xFF155C53.toInt() else 0xFFC5E9D7.toInt(), true))
-                        addState(intArrayOf(), shape(when (key) { "确认" -> 0xFF0F766E.toInt(); "删除" -> 0xFFFFE8CE.toInt(); else -> 0xFFFFFFFF.toInt() }))
+                        addState(intArrayOf(android.R.attr.state_focused), shape(if (key == "确认") colors.primary else colors.focused, true))
+                        addState(intArrayOf(android.R.attr.state_pressed), shape(if (key == "确认") colors.primary else colors.focused, true))
+                        addState(intArrayOf(), shape(when (key) { "确认" -> colors.primary; "删除" -> colors.warning; else -> colors.panel }))
                     }
-                    setTextColor(if (key == "确认") android.graphics.Color.WHITE else 0xFF173B35.toInt())
+                    setTextColor(if (key == "确认") android.graphics.Color.WHITE else colors.ink)
                     stateListAnimator = null
                     backgroundTintList = null
                     setOnClickListener {
@@ -271,7 +333,9 @@ internal object ChildrenQuota {
             }
             if (digit >= 0 || code == android.view.KeyEvent.KEYCODE_DEL) {
                 if (event.action == android.view.KeyEvent.ACTION_DOWN) {
-                    if (digit >= 0) append(digit.toString()) else { input = input.dropLast(1); refresh() }
+                    if (event.repeatCount == 0) {
+                        if (digit >= 0) append(digit.toString()) else { input = input.dropLast(1); refresh() }
+                    }
                 }
                 true
             } else false
@@ -285,43 +349,52 @@ internal object ChildrenQuota {
         dialog.show()
     }
 
-    private fun verifyParent(activity: Activity, accepted: () -> Unit) {
+    private fun verifyParent(activity: Activity, cancelled: () -> Unit = {}, accepted: () -> Unit) {
         init(activity)
         val random = java.util.Random()
         val a = random.nextInt(8) + 2; val b = random.nextInt(8) + 2
         val digits = arrayOf("零", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖")
         numberPanel(activity, "家长验证：${digits[a]} × ${digits[b]} = ？", "点击数字输入答案，输入 10 请依次按 1、0。", 2,
-            validate = { if (it == a * b) null else "答案不正确，请删除后重新输入" }, accepted = { accepted() })
+            validate = { if (it == a * b) null else "答案不正确，请删除后重新输入" },
+            accepted = { accepted() }, cancelled = cancelled)
     }
     fun parent(activity: Activity, after: () -> Unit) {
-        verifyParent(activity) { showParentMenu(activity, after) }
+        val origin = activity.currentFocus
+        val restore = { restoreFocus(activity, origin) }
+        parentFlow(activity, { after(); restore() }, restore)
     }
-    private fun showParentMenu(activity: Activity, after: () -> Unit) {
+    private fun parentFlow(activity: Activity, after: () -> Unit, cancelled: () -> Unit) {
+        verifyParent(activity, cancelled = cancelled) { showParentMenu(activity, after, cancelled) }
+    }
+    private fun showParentMenu(activity: Activity, after: () -> Unit, cancelled: () -> Unit) {
+        if (activity.isFinishing || activity.isDestroyed) return
         settle()
+        val colors = palette(activity)
+        val tv = isTv(activity)
         fun dp(n: Int) = (n * activity.resources.displayMetrics.density).toInt()
         val daily = dailyMinutes(activity)
         val left = remaining(activity)
-        val total = (daily + store.getInt("bonus", 0)).coerceAtLeast(1) * 60_000L
+        val total = (daily.toLong() + store.getInt("bonus", 0)).coerceAtLeast(1L) * 60_000L
         val manual = store.getStringSet("titles", emptySet()).orEmpty().filterNot(::isBuiltIn).sorted()
-        val ink = 0xFF203C33.toInt()
-        val muted = 0xFF637B70.toInt()
+        val ink = colors.ink
+        val muted = colors.muted
         fun rounded(color: Int, stroke: Int? = null) = android.graphics.drawable.GradientDrawable().apply {
             setColor(color); cornerRadius = dp(15).toFloat()
-            if (stroke != null) setStroke(dp(1).coerceAtLeast(1), stroke)
+            if (stroke != null) setStroke(dp(if (stroke == colors.focus) 3 else 1).coerceAtLeast(1), stroke)
         }
         fun label(text: String, size: Float, color: Int = ink) = android.widget.TextView(activity).apply {
             this.text = text; textSize = size; setTextColor(color)
         }
         fun action(text: String, primary: Boolean = false, click: () -> Unit) = android.widget.TextView(activity).apply {
             this.text = text; textSize = 16f; gravity = android.view.Gravity.CENTER
-            setTextColor(if (primary) android.graphics.Color.WHITE else 0xFF306C50.toInt())
+            setTextColor(if (primary) android.graphics.Color.WHITE else colors.ink)
             setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(dp(10), dp(10), dp(10), dp(10))
             isFocusable = true; isClickable = true
-            background = rounded(if (primary) 0xFF599F7D.toInt() else 0xFFE6F2EA.toInt())
+            background = rounded(if (primary) colors.primary else colors.button)
             setOnFocusChangeListener { view, focused ->
-                view.background = rounded(if (primary) 0xFF599F7D.toInt() else 0xFFE6F2EA.toInt(),
-                    if (focused) 0xFF1E765A.toInt() else null)
+                view.background = rounded(if (primary) colors.primary else if (focused) colors.focused else colors.button,
+                    if (focused) colors.focus else null)
                 if (focused) view.post {
                     view.requestRectangleOnScreen(android.graphics.Rect(0, 0, view.width, view.height), false)
                 }
@@ -329,8 +402,14 @@ internal object ChildrenQuota {
             setOnClickListener { click() }
         }
         lateinit var dialog: AlertDialog
-        fun openLimit(fixed: Boolean) {
+        var advancing = false
+        fun advance(next: () -> Unit) {
+            advancing = true
             dialog.dismiss()
+            next()
+        }
+        fun reopen() = showParentMenu(activity, after, cancelled)
+        fun openLimit(fixed: Boolean) = advance {
             numberPanel(activity, if (fixed) "修改每日固定额度" else "仅今天加时",
                 if (fixed) "当前每天 $daily 分钟。修改后今天立即生效，以后每天沿用新额度；已用时间不清零。"
                 else "每日固定 $daily 分钟。这里只增加今天的时间，不改变每日固定额度。", 3,
@@ -344,12 +423,14 @@ internal object ChildrenQuota {
                 accepted = { minutes ->
                     settle()
                     store.edit().putInt(if (fixed) "limit" else "bonus",
-                        if (fixed) minutes else store.getInt("bonus", 0) + minutes).apply()
+                        if (fixed) minutes else (store.getInt("bonus", 0).toLong() + minutes).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()).apply()
+                    if (remaining() > 60_000L) warnedDay = ""
+                    enforce()
                     android.widget.Toast.makeText(activity,
                         if (fixed) "每日固定额度已改为 $minutes 分钟，明天同样生效" else "今天已加 $minutes 分钟，明天仍为 $daily 分钟",
                         android.widget.Toast.LENGTH_LONG).show()
                     after()
-                })
+                }, cancelled = { reopen() })
         }
         val content = android.widget.LinearLayout(activity).apply {
             orientation = android.widget.LinearLayout.VERTICAL
@@ -361,27 +442,30 @@ internal object ChildrenQuota {
         heading.addView(label("儿童时间管理", 22f).apply { setTypeface(null, android.graphics.Typeface.BOLD) },
             android.widget.LinearLayout.LayoutParams(0, -2, 1f))
         val close = action("关闭") { dialog.dismiss() }.apply {
-            setTextColor(muted); background = rounded(0xFFFFFDF6.toInt()); setTypeface(null, android.graphics.Typeface.NORMAL)
+            setTextColor(muted); background = rounded(colors.surface); setTypeface(null, android.graphics.Typeface.NORMAL)
         }
         heading.addView(close, android.widget.LinearLayout.LayoutParams(-2, dp(48)))
         content.addView(heading)
         val status = android.widget.LinearLayout(activity).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = rounded(android.graphics.Color.WHITE, 0xFFDCE9DF.toInt())
+            background = rounded(colors.panel, colors.border)
         }
         val statusLine = android.widget.LinearLayout(activity).apply {
             orientation = android.widget.LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL
         }
-        statusLine.addView(label(if (left <= 0) "今日时间已用完" else "今日剩余 ${(left + 59_999) / 60_000} 分钟", 19f).apply {
+        statusLine.addView(label(quotaRemainingLabel(left, tv), 19f).apply {
             setTypeface(null, android.graphics.Typeface.BOLD)
         }, android.widget.LinearLayout.LayoutParams(0, -2, 1f))
         statusLine.addView(label("每日 $daily 分钟", 14f, muted))
         status.addView(statusLine)
+        if (tv) status.addView(label("已看 ${(used + 59_999) / 60_000} 分钟  ·  今天总额度 ${total / 60_000} 分钟", 14f, muted).apply {
+            setPadding(0, dp(6), 0, 0)
+        })
         val progress = android.widget.ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 1000; this.progress = ((left.toDouble() / total).coerceIn(0.0, 1.0) * 1000).toInt()
-            progressTintList = android.content.res.ColorStateList.valueOf(0xFF599F7D.toInt())
-            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0xFFE6F2EA.toInt())
+            progressTintList = android.content.res.ColorStateList.valueOf(if (tv) colors.focus else 0xFF599F7D.toInt())
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(colors.button)
             contentDescription = "今日剩余时间"
         }
         status.addView(progress, android.widget.LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(12) })
@@ -399,28 +483,18 @@ internal object ChildrenQuota {
         if (manual.isEmpty()) content.addView(label("还没有手动加入的作品。内置儿童清单里的动画已自动计时。", 14f, muted))
         else manual.forEach { title ->
             content.addView(action("$title  ·  管理") {
-                dialog.dismiss()
-                AlertDialog.Builder(activity).setTitle("移除《$title》的儿童计时？")
-                    .setMessage("移除后该作品不再计入儿童额度，不会清零今天已用时间。")
-                    .setPositiveButton("家长验证后移除") { _, _ ->
-                        verifyParent(activity) {
-                            val titles = store.getStringSet("titles", emptySet()).orEmpty().toMutableSet()
-                            titles.remove(title)
-                            store.edit().putStringSet("titles", titles).apply()
-                            after()
-                        }
-                    }.setNegativeButton("取消") { _, _ -> showParentMenu(activity, after) }.show()
+                advance { confirmRemove(activity, title, after, { reopen() }) }
             }, android.widget.LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(4) })
         }
         content.addView(label("内置清单自动识别，不能移除；手动加入的作品须经家长验证后移除。", 13f, muted).apply { setPadding(0, dp(14), 0, 0) })
-        content.addView(action("查看全部受管理作品") { dialog.dismiss(); showManagedTitles(activity, after) },
+        content.addView(action("查看全部受管理作品") { advance { showManagedTitles(activity, after, { reopen() }) } },
             android.widget.LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(10) })
         val scroll = android.widget.ScrollView(activity).apply { isFillViewport = false; addView(content) }
-        dialog = AlertDialog.Builder(android.view.ContextThemeWrapper(activity, android.R.style.Theme_Material_Light_Dialog_Alert))
-            .setView(scroll).create()
+        dialog = builder(activity).setView(scroll).create()
+        dialog.setOnDismissListener { if (!advancing) cancelled() }
         dialog.setOnShowListener {
             stylePanel(activity, dialog)
-            dialog.window?.setLayout(minOf(dp(520), (activity.resources.displayMetrics.widthPixels * .94f).toInt()),
+            dialog.window?.setLayout(minOf(dp(if (tv) 620 else 520), (activity.resources.displayMetrics.widthPixels * .94f).toInt()),
                 android.view.WindowManager.LayoutParams.WRAP_CONTENT)
             actions.getChildAt(0).requestFocus()
         }
@@ -432,38 +506,74 @@ internal object ChildrenQuota {
         init(context)
         return if (isBuiltIn(title)) "自动识别" else "手动/历史加入"
     }
-    private fun showManagedTitles(activity: Activity, after: () -> Unit) {
+    private fun confirmRemove(activity: Activity, title: String, after: () -> Unit, cancelled: () -> Unit) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        var advancing = false
+        val dialog = builder(activity).setTitle("移除《$title》的儿童计时？")
+            .setMessage("移除后该作品不再计入儿童额度，不会清零今天已用时间。")
+            .setPositiveButton("家长验证后移除") { _, _ ->
+                advancing = true
+                verifyParent(activity, cancelled = cancelled) {
+                    val titles = store.getStringSet("titles", emptySet()).orEmpty().toMutableSet()
+                    titles.remove(title)
+                    store.edit().putStringSet("titles", titles).apply()
+                    after()
+                }
+            }.setNegativeButton("取消", null).create()
+        dialog.setOnDismissListener { if (!advancing) cancelled() }
+        dialog.setOnShowListener { stylePanel(activity, dialog) }
+        dialog.show()
+    }
+
+    private fun showManagedTitles(activity: Activity, after: () -> Unit, cancelled: () -> Unit) {
+        if (activity.isFinishing || activity.isDestroyed) return
         val automatic = ChildrenCatalog.preloadOrder()
         val manual = store.getStringSet("titles", emptySet()).orEmpty().filterNot(::isBuiltIn).sorted()
         val rows = manual.map { "手动/历史 · $it" } + automatic.map { "自动 · $it" }
-        AlertDialog.Builder(activity).setTitle("受管理作品 · 自动 ${automatic.size} 部 / 手动 ${manual.size} 部")
+        var advancing = false
+        val dialog = builder(activity).setTitle("受管理作品 · 自动 ${automatic.size} 部 / 手动 ${manual.size} 部")
             .setItems(rows.toTypedArray()) { _, index ->
+                advancing = true
+                val reopen = { showManagedTitles(activity, after, cancelled) }
                 if (index >= manual.size) {
-                    AlertDialog.Builder(activity).setTitle(automatic[index - manual.size])
+                    val info = builder(activity).setTitle(automatic[index - manual.size])
                         .setMessage("内置系列自动纳入，每季及匹配的系列副标题共同受每日额度限制。")
-                        .setPositiveButton("关闭", null).show()
+                        .setPositiveButton("关闭", null).create()
+                    info.setOnDismissListener { reopen() }
+                    info.setOnShowListener { stylePanel(activity, info) }
+                    info.show()
                 } else {
-                    val title = manual[index]
-                    AlertDialog.Builder(activity).setTitle("移除《$title》的儿童计时？")
-                        .setMessage("移除后该作品不再计入儿童额度。不会清零今天已用时间。")
-                        .setPositiveButton("家长验证后移除") { _, _ ->
-                            verifyParent(activity) {
-                                val titles = store.getStringSet("titles", emptySet()).orEmpty().toMutableSet()
-                                titles.remove(title)
-                                store.edit().putStringSet("titles", titles).apply()
-                                after()
-                            }
-                        }.setNegativeButton("取消", null).show()
+                    confirmRemove(activity, manual[index], after, reopen)
                 }
-            }.setNegativeButton("关闭", null).show()
+            }.setNegativeButton("返回", null).create()
+        dialog.setOnDismissListener { if (!advancing) cancelled() }
+        dialog.setOnShowListener { stylePanel(activity, dialog) }
+        dialog.show()
     }
     fun locked(activity: Activity, onClose: (() -> Unit)? = null, after: () -> Unit) {
-        AlertDialog.Builder(android.view.ContextThemeWrapper(activity, android.R.style.Theme_Material_Light_Dialog_Alert))
+        if (activity.isFinishing || activity.isDestroyed) return
+        val origin = activity.currentFocus
+        var advancing = false
+        fun reopen() {
+            if (!activity.isFinishing && !activity.isDestroyed) {
+                if (remaining(activity) > 0L) after() else locked(activity, onClose, after)
+            }
+        }
+        val dialog = builder(activity)
             .setCustomTitle(panelTitle(activity, "今天的儿童时间已用完"))
             .setMessage("每日固定 ${dailyMinutes(activity)} 分钟，明天恢复为 ${dailyMinutes(activity)} 分钟。家长可通过计算题仅给今天加时。")
-            .setPositiveButton("家长加时") { _, _ -> parent(activity, after) }
-            .setNegativeButton(if (onClose == null) "关闭" else "返回", { _, _ -> onClose?.invoke() }).create().also { dialog ->
-                dialog.setOnShowListener { stylePanel(activity, dialog) }; dialog.show()
+            .setPositiveButton("家长加时") { _, _ ->
+                advancing = true
+                parentFlow(activity, { reopen() }, { reopen() })
             }
+            .setNegativeButton(if (onClose == null) "关闭" else "返回", null).create()
+        dialog.setOnDismissListener {
+            if (!advancing) {
+                onClose?.invoke()
+                restoreFocus(activity, origin)
+            }
+        }
+        dialog.setOnShowListener { stylePanel(activity, dialog) }
+        dialog.show()
     }
 }

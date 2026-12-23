@@ -67,6 +67,9 @@ internal object BackgroundPlayback {
         val p = player ?: return
         val index = p.currentMediaItemIndex
         val url = urls.getOrNull(index) ?: return
+        // A disconnected, not-yet-prepared or candidate source cannot overwrite the saved episode.
+        if (p.playerError != null || p.playbackState != Player.STATE_READY ||
+            p.currentMediaItem?.localConfiguration?.uri?.toString() != url) return
         val position = p.currentPosition
         val episode = episodeIndexes.getOrElse(index) { -1 }
         val entry = if (position > 5000) HistoryEntry(
@@ -102,7 +105,10 @@ class PlaybackService : Service() {
         BackgroundPlayback.running = true
         session = MediaSession(this, "ShiguangCinema").apply {
             setCallback(object : MediaSession.Callback() {
-                override fun onPlay() { BackgroundPlayback.player?.play(); updateNotification() }
+                override fun onPlay() {
+                    BackgroundPlayback.player?.let { if (ChildrenQuota.canPlay(this@PlaybackService, it)) it.play() }
+                    updateNotification()
+                }
                 override fun onPause() { BackgroundPlayback.player?.pause(); updateNotification() }
                 override fun onStop() { stopPlayback() }
             })
@@ -116,7 +122,7 @@ class PlaybackService : Service() {
         observeCurrentPlayer()
         if (intent?.action == ACTION_STOP) { stopPlayback(); return START_NOT_STICKY }
         if (intent?.action == ACTION_TOGGLE) {
-            BackgroundPlayback.player?.let { if (it.isPlaying) it.pause() else it.play() }
+            BackgroundPlayback.player?.let { if (it.isPlaying) it.pause() else if (ChildrenQuota.canPlay(this, it)) it.play() }
         }
         try {
             startForeground(NOTIFICATION_ID, notification())
