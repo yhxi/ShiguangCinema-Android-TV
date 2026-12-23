@@ -36,8 +36,8 @@ android {
         // 23 = Android 6.0：Media3 的下限之上，老盒子都能装
         minSdk = 23
         targetSdk = 37
-        versionCode = 91
-        versionName = "1.5.10"
+        versionCode = 92
+        versionName = "1.5.11"
     }
 
     signingConfigs {
