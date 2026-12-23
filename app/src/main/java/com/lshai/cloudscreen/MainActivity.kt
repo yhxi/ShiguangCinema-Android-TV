@@ -184,6 +184,14 @@ class MainActivity : EdgeSwipeBackActivity() {
     private var uiMonitor: UiFrameMonitor? = null
     private var lastRepeatKeyAt = 0L
     private var homeFocusedTitle: String? = null
+    private var homeFocusedWorkKey: String? = null
+    private var homeFilterRow: ViewGroup? = null
+    private var homeLoadingHint: View? = null
+    private var homeTagFilterPending = false
+    private var homeLastPrefetch: Triple<Int, Int, Int>? = null
+    private fun tvHomeLayout() = TvHomeLayout.forWidth(resources.configuration.screenWidthDp)
+    private fun distinctRecommendations(type: String, items: List<DoubanItem>) =
+        if (isTvDevice) items.distinctBy { tvHomeWorkKey(type, it) } else items.distinctBy { it.title.trim() }
     private var homeLastHeaderFocus: View? = null
     /** 收藏自动检查的节流：本次进程内最近一次检查时间 */
     private var lastFavoriteCheckAt = 0L
@@ -428,6 +436,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             homeRvPosition = navigation?.getInt("homePosition") ?: 0
             homeRvOffset = navigation?.getInt("homeOffset") ?: 0
             homeFocusedTitle = navigation?.getString("homeTitle")
+            homeFocusedWorkKey = navigation?.getString("homeWorkKey")
             showBoot(navigation?.getString("homeHistoryTitle"))
             if (navigation != null) restoreNavigation(navigation)
         }
@@ -445,6 +454,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             putInt("homePosition", homeRvPosition)
             putInt("homeOffset", homeRvOffset)
             putString("homeTitle", homeFocusedTitle)
+            putString("homeWorkKey", homeFocusedWorkKey)
             putString("homeHistoryTitle", homeHistoryReturnTitle
                 ?: (root.findFocus()?.tag as? String)?.takeIf { it.startsWith("history:") }?.removePrefix("history:"))
             putInt("childSection", childrenSectionIndex)
@@ -543,7 +553,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         if (recommendItems.isNotEmpty()) return
         val cached = prefs.loadRecommendCache() ?: return
         mediaType = cached.first
-        recommendItems = cached.second
+        recommendItems = if (isTvDevice) distinctRecommendations(cached.first, cached.second) else cached.second
     }
 
     override fun onDestroy() {
@@ -641,6 +651,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             imageLoader.updateApi(api)
             searchCache.clear(); detailCache.clear()
             recommendItems = emptyList(); recommendRequested = false
+            homeFocusedWorkKey = null; homeFocusedTitle = null
             if (currentScreen == "recommend") showRecommend()
         }
         startHomeCoverNetworkWatch()
@@ -6371,7 +6382,8 @@ class MainActivity : EdgeSwipeBackActivity() {
             clipToPadding = false
         }
         val scroll = hScroll(row).apply { isFillViewport = false }
-        val cardWidth = ((resources.displayMetrics.widthPixels - dp(96) - dp(24)) / 3).coerceAtLeast(dp(180))
+        val visibleCards = if (resources.configuration.screenWidthDp < 760) 2 else 3
+        val cardWidth = ((resources.displayMetrics.widthPixels - dp(tvHomeLayout().sideDp * 2) - dp(12 * (visibleCards - 1))) / visibleCards).coerceAtLeast(dp(180))
         val coverWidth = (cardWidth * 0.29f).toInt().coerceIn(dp(66), dp(84))
         val coverHeight = coverWidth * 3 / 2
         val contentHeight = maxOf(coverHeight, dp((99 * resources.configuration.fontScale.coerceAtLeast(1f)).toInt()))
@@ -7922,6 +7934,14 @@ class MainActivity : EdgeSwipeBackActivity() {
             val order = listOf("", "最新", "热门", "高分")
             val next = order[(order.indexOf(prefs.recommendTag).let { if (it < 0) 0 else it } + 1) % order.size]
             prefs.recommendTag = next
+            if (isTvDevice) {
+                homeFocusedWorkKey = null; homeFocusedTitle = null
+                homeTagFilterPending = true
+                (homeFilterRow?.let { it.getChildAt(it.childCount - 1) } as? TextView)?.let { label ->
+                    label.text = label.text.toString().substringBefore(':').substringBefore('\uFF1A') + "\uFF1A" +
+                        (if (next.isEmpty()) "\u6DF7\u5408" else next)
+                }
+            }
             noMoreRecommend = false
             isLoadingMore = false
             lastVisibleIndex = 0
@@ -7937,8 +7957,12 @@ class MainActivity : EdgeSwipeBackActivity() {
             loadRecommend()
         })
         col.addView(titleRow)
+        homeFilterRow = titleRow
+        homeLoadingHint = null
         if (recommendItems.isEmpty() && bootNotice == null) {
-            col.addView(hintText("正在整理最新热门推荐…"))
+            val hint = hintText("正在整理最新热门推荐…")
+            col.addView(hint)
+            homeLoadingHint = hint
         }
 
         showRecommendFeed(col, historyFocusTitle)
@@ -7956,12 +7980,15 @@ class MainActivity : EdgeSwipeBackActivity() {
         // 手机端没有 GridView，清掉引用免得 loadRecommend 去同步一个不存在的高度
         homeGrid = null
         homeScroll = null
-        val columns = if (isTvDevice) 6 else 2
+        val columns = if (isTvDevice) tvHomeLayout().columns else 2
+        val sidePadding = if (isTvDevice) tvHomeLayout().sideDp else 20
         val restorePosition = homeRvPosition
         val restoreOffset = homeRvOffset
         val historyFocus = historyFocusTitle?.let { header.findViewWithTag<View>("history:$it") }?.takeIf { isTvDevice }
         val restoreTitle = homeFocusedTitle.takeIf { historyFocus == null }
-        val restoreTitlePosition = restoreTitle?.let { title -> recommendItems.indexOfFirst { it.title == title } + 1 } ?: 0
+        val restoreTitlePosition = if (isTvDevice && historyFocus == null) {
+            tvHomeFocusIndex(mediaType, recommendItems, homeFocusedWorkKey, restoreTitle) + 1
+        } else 0
         homeLastHeaderFocus = null
         val rv = RecyclerView(this).apply {
             layoutManager = GridLayoutManager(this@MainActivity, columns).apply {
@@ -7969,7 +7996,7 @@ class MainActivity : EdgeSwipeBackActivity() {
                     override fun getSpanSize(position: Int): Int = if (position == 0) columns else 1
                 }
             }
-            setPadding(dp(if (isTvDevice) 48 else 20), 0, dp(if (isTvDevice) 48 else 20), dp(16))
+            setPadding(dp(sidePadding), 0, dp(sidePadding), dp(16))
             clipToPadding = false
             clipChildren = false
             isVerticalScrollBarEnabled = false
@@ -7980,6 +8007,8 @@ class MainActivity : EdgeSwipeBackActivity() {
         val feed = HomeFeedAdapter(header)
         rv.adapter = feed
         homeRecycler = rv
+        homeLastPrefetch = null
+        homePrefetchGeneration++
         rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                 val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
@@ -8016,12 +8045,16 @@ class MainActivity : EdgeSwipeBackActivity() {
                 }
             }
         }
+        if (isTvDevice) rv.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val lm = rv.layoutManager as? LinearLayoutManager ?: return@addOnLayoutChangeListener
+            scheduleHomePosterPrefetch(rv, lm.findLastVisibleItemPosition(), columns)
+        }
         setScreen(rv, focusFirst = restorePosition <= 0 && restoreOffset == 0 && !(isTvDevice && restoreTitlePosition > 0))
-        if (restorePosition >= 0 && (restorePosition > 0 || restoreOffset != 0 || (isTvDevice && restoreTitlePosition > 0))) {
+        if ((restorePosition >= 0 && (restorePosition > 0 || restoreOffset != 0)) || (isTvDevice && restoreTitlePosition > 0)) {
             suppressAutoLoad = true
             rv.post {
                 (rv.layoutManager as? LinearLayoutManager)
-                    ?.scrollToPositionWithOffset(restorePosition, restoreOffset)
+                    ?.scrollToPositionWithOffset(restorePosition.coerceIn(0, feed.itemCount - 1), restoreOffset)
                 if (isTvDevice && restoreTitlePosition > 0) {
                     val pos = restoreTitlePosition
                     if (pos > 0) {
@@ -8105,7 +8138,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             val popular = async(Dispatchers.IO) {
                 runCatching { api.douban(type, "热门", 0, 8) }.getOrDefault(emptyList())
             }
-            (latest.await() + popular.await()).distinctBy { it.title.trim() }
+            distinctRecommendations(type, latest.await() + popular.await())
         }, { items ->
             if (items.isEmpty()) {
                 toast("「$label」暂时没有推荐，保持原来的列表")
@@ -8117,6 +8150,8 @@ class MainActivity : EdgeSwipeBackActivity() {
             recommendRetry = null
             recommendRetryAttempts = 0
             mediaType = type
+            homeTagFilterPending = false
+            homeFocusedWorkKey = null; homeFocusedTitle = null
             recommendItems = items
             recommendPage = 0
             recommendRequested = true
@@ -8177,7 +8212,7 @@ class MainActivity : EdgeSwipeBackActivity() {
                     catch (e: Exception) { Result.failure(e) }
                 }
             }.awaitAll()
-            val available = results.flatMap { it.getOrDefault(emptyList()) }.distinctBy { it.title.trim() }
+            val available = distinctRecommendations(loadingType, results.flatMap { it.getOrDefault(emptyList()) })
             if (available.isEmpty() && results.any { it.isFailure }) throw results.first { it.isFailure }.exceptionOrNull()!!
             available to results.any { it.isFailure }
         }, { (items, partialFailure) ->
@@ -8193,14 +8228,40 @@ class MainActivity : EdgeSwipeBackActivity() {
             } else {
                 if (partialFailure && !more) queueRecommendRetry(more = false) else recommendRetryAttempts = 0
                 val appending = more && recommendItems.isNotEmpty() && currentScreen == "recommend"
-                val previousCount = recommendItems.size
-                val updated = (if (more) recommendItems + items else items)
-                    .distinctBy { it.title.trim() }
-                val unchanged = !more && updated == recommendItems
+                val previousItems = recommendItems
+                val previousCount = previousItems.size
+                // On TV, retain cached rows during a partial first-page refresh and replace their metadata by key.
+                val incoming = if (isTvDevice && !more && partialFailure && !homeTagFilterPending) {
+                    mergeTvHomePartial(loadingType, items, previousItems)
+                } else items
+                if (!more) homeTagFilterPending = false
+                val updated = distinctRecommendations(loadingType, if (more) previousItems + incoming else incoming)
+                val unchanged = !more && updated == previousItems
                 recommendItems = updated
                 recommendPage = page
                 // 落盘：下次冷启动先用这份渲染
                 prefs.saveRecommendCache(mediaType, recommendItems)
+                if (isTvDevice) {
+                    if (currentScreen != "recommend") return@runApiK
+                    val rv = homeRecycler
+                    val feed = rv?.adapter as? HomeFeedAdapter
+                    if (rv != null && feed != null && rv.isAttachedToWindow && homeFilterRow != null) {
+                        homeLoadingHint?.let { (it.parent as? ViewGroup)?.removeView(it) }
+                        homeLoadingHint = null
+                        if (!unchanged && updated != previousItems) {
+                            feed.applyTvRows(previousItems, updated)
+                            homeLastPrefetch = null
+                            homePrefetchGeneration++
+                            rv.post {
+                                if (homeRecycler === rv && currentScreen == "recommend") {
+                                    val lm = rv.layoutManager as? LinearLayoutManager ?: return@post
+                                    scheduleHomePosterPrefetch(rv, lm.findLastVisibleItemPosition(), tvHomeLayout().columns)
+                                }
+                            }
+                        }
+                        return@runApiK
+                    }
+                }
                 if (unchanged && currentScreen == "recommend") return@runApiK
                 if (appending && (homeGrid != null || homeRecycler != null)) {
                     // 追加数据只刷新适配器。以前每翻一页都把整页重建一遍，
@@ -8230,10 +8291,11 @@ class MainActivity : EdgeSwipeBackActivity() {
 
     /** 海报单元格的尺寸参数：电视 6 列、手机 2 列，左右留白也要算进去 */
     private fun recommendCellMetrics(): IntArray {
-        val columns = if (isTvDevice) 6 else 2
-        val sidePadding = if (isTvDevice) dp(96) else dp(40)
+        val columns = if (isTvDevice) tvHomeLayout().columns else 2
+        val sidePadding = if (isTvDevice) dp(tvHomeLayout().sideDp * 2) else dp(40)
         val gap = dp(if (isTvDevice) 18 else 12) * (columns - 1)
-        val posterWidth = (resources.displayMetrics.widthPixels - sidePadding - gap) / columns
+        val posterWidth = if (isTvDevice) tvHomeLayout().posterWidthPx(resources.displayMetrics.widthPixels, dp(tvHomeLayout().sideDp), dp(2))
+            else (resources.displayMetrics.widthPixels - sidePadding - gap) / columns
         return intArrayOf(posterWidth, (posterWidth * 1.43f).toInt())
     }
 
@@ -8276,12 +8338,20 @@ class MainActivity : EdgeSwipeBackActivity() {
     /** Preload only the next row, after visible requests have had a chance to start. */
     private fun scheduleHomePosterPrefetch(rv: RecyclerView, lastVisible: Int, columns: Int) {
         if (lastVisible < 0) return
+        if (isTvDevice) {
+            val signature = Triple(lastVisible, columns, recommendItems.size)
+            if (signature == homeLastPrefetch) return
+            homeLastPrefetch = signature
+        }
         val generation = ++homePrefetchGeneration
         rv.postDelayed({
             if (!rv.isAttachedToWindow || currentScreen != "recommend" || generation != homePrefetchGeneration) return@postDelayed
             val metrics = recommendCellMetrics()
             // Position zero is the full-width header, so lastVisible is the next item index.
-            for (index in lastVisible until minOf(lastVisible + columns, recommendItems.size)) {
+            val rows = if (isTvDevice && getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == false) {
+                (rv.height / (metrics[1] + dp(65)).coerceAtLeast(1)).coerceIn(1, 2)
+            } else 1
+            for (index in tvHomePrefetchIndices(lastVisible, recommendItems.size, columns, rows)) {
                 val item = recommendItems[index]
                 imageLoader.load(item.cover, metrics[0], metrics[1], background = true,
                     needed = { rv.isAttachedToWindow && currentScreen == "recommend" && generation == homePrefetchGeneration }) { }
@@ -8300,22 +8370,22 @@ class MainActivity : EdgeSwipeBackActivity() {
 
     private fun loadHomeArtwork(
         image: ImageView, title: String, cover: String, width: Int, height: Int, banner: Boolean = false,
-        alternatives: List<String> = emptyList(), onArtworkReady: (String) -> Unit = {},
+        alternatives: List<String> = emptyList(), artworkKey: String = title, onArtworkReady: (String) -> Unit = {},
     ) {
         val previousTitle = image.tag as? String
-        if (previousTitle != title) {
+        if (previousTitle != artworkKey) {
             image.setImageDrawable(null)
             image.background = HomePosterArtwork(title, dp(14).toFloat(), banner)
         }
-        image.tag = title
+        image.tag = artworkKey
         val subscription = posterSubscription(image)
         val requestApi = api
-        val cached = prefs.cachedArtworkUrl(title)
+        val cached = prefs.cachedArtworkUrl(artworkKey)
         val urls = (listOf(cover, cached) + alternatives).filter { it.isNotBlank() }.distinct()
         fun show(url: String, bitmap: android.graphics.Bitmap) {
             if (!subscription.get() || requestApi !== api) return
-            image.setImageBitmap(bitmap)
-            prefs.rememberArtworkUrl(title, url)
+            if (!isTvDevice || (image.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap !== bitmap) image.setImageBitmap(bitmap)
+            prefs.rememberArtworkUrl(artworkKey, url)
             onArtworkReady(url)
         }
         fun tryCover(index: Int) {
@@ -8339,7 +8409,8 @@ class MainActivity : EdgeSwipeBackActivity() {
         val rating = cell.getChildAt(2) as TextView
         label.text = item.title
         rating.text = if (item.rating.isEmpty()) "新剧 · 热播" else "★ ${item.rating}  ·  热播"
-        loadHomeArtwork(img, item.title, item.cover, posterWidth, posterHeight)
+        loadHomeArtwork(img, item.title, item.cover, posterWidth, posterHeight,
+            artworkKey = if (isTvDevice) tvHomeWorkKey(mediaType, item) else item.title)
         cell.setOnClickListener { doSearch(item.title) }
     }
 
@@ -8368,6 +8439,35 @@ class MainActivity : EdgeSwipeBackActivity() {
         androidx.recyclerview.widget.RecyclerView.Adapter<HomeFeedAdapter.Holder>() {
 
         inner class Holder(view: View) : androidx.recyclerview.widget.RecyclerView.ViewHolder(view)
+        private val stableIds = mutableMapOf<String, Long>()
+        private var nextStableId = 1L
+        init { if (isTvDevice) setHasStableIds(true) }
+
+        override fun getItemId(position: Int): Long =
+            if (!isTvDevice) RecyclerView.NO_ID else if (position == 0) 0L
+            else stableIds.getOrPut(tvHomeWorkKey(mediaType, recommendItems[position - 1])) { nextStableId++ }
+
+        fun applyTvRows(old: List<DoubanItem>, new: List<DoubanItem>) {
+            val newKeys = new.map { tvHomeWorkKey(mediaType, it) }
+            // Upgrade exact legacy cache identities without dropping a focused row.
+            val oldKeys = old.map { item ->
+                val key = tvHomeWorkKey(mediaType, item)
+                val upgraded = tvHomeLegacyUpgrade(mediaType, item, old, new)
+                if (upgraded != null) {
+                    stableIds[key]?.let { id -> if (upgraded !in stableIds) stableIds[upgraded] = id }
+                    if (homeFocusedWorkKey == key) homeFocusedWorkKey = upgraded
+                    upgraded
+                } else key
+            }
+            androidx.recyclerview.widget.DiffUtil.calculateDiff(object : androidx.recyclerview.widget.DiffUtil.Callback() {
+                override fun getOldListSize() = old.size + 1
+                override fun getNewListSize() = new.size + 1
+                override fun areItemsTheSame(a: Int, b: Int): Boolean =
+                    if (a == 0 || b == 0) a == b else oldKeys[a - 1] == newKeys[b - 1]
+                override fun areContentsTheSame(a: Int, b: Int): Boolean =
+                    if (a == 0 || b == 0) a == b else old[a - 1] == new[b - 1]
+            }).dispatchUpdatesTo(this)
+        }
 
         override fun getItemCount(): Int = 1 + recommendItems.size
 
@@ -8391,14 +8491,23 @@ class MainActivity : EdgeSwipeBackActivity() {
                     cell.isFocusable = true
                     applyFocusStyle(cell, PANEL, onFocusChanged = { focused ->
                         if (focused) {
-                            homeFocusedTitle = cell.tag as? String
+                            homeFocusedTitle = (cell.getChildAt(1) as? TextView)?.text?.toString()
+                            homeFocusedWorkKey = cell.tag as? String
                             cell.requestRectangleOnScreen(android.graphics.Rect(-dp(8), -dp(8), cell.width + dp(8), cell.height + dp(8)))
                         }
                     }, focusScale = 1.02f)
                     cell.setOnKeyListener { _, code, event ->
                         val position = (cell.layoutParams as? RecyclerView.LayoutParams)?.viewAdapterPosition ?: -1
-                        if (code == KeyEvent.KEYCODE_DPAD_UP && event.action == KeyEvent.ACTION_DOWN && position in 1..6) {
-                            (homeHistoryFirst?.takeIf { it.isShown } ?: homeLastHeaderFocus ?:
+                        if (code == KeyEvent.KEYCODE_DPAD_UP && event.action == KeyEvent.ACTION_DOWN && position in 1..tvHomeLayout().columns) {
+                            val focusableFilter = homeFilterRow?.let { row ->
+                                (0 until row.childCount).map(row::getChildAt).filter { it.isFocusable && it.isShown }
+                                    .minByOrNull { button ->
+                                        val cellPos = IntArray(2); val buttonPos = IntArray(2)
+                                        cell.getLocationOnScreen(cellPos); button.getLocationOnScreen(buttonPos)
+                                        kotlin.math.abs((buttonPos[0] + button.width / 2) - (cellPos[0] + cell.width / 2))
+                                    }
+                            }
+                            (focusableFilter ?: homeHistoryFirst?.takeIf { it.isShown } ?: homeLastHeaderFocus ?:
                                 homeBarRows.lastOrNull()?.let { row ->
                                     (0 until row.childCount).map(row::getChildAt).firstOrNull { it.isFocusable }
                                 })?.requestFocus() == true
@@ -8418,7 +8527,7 @@ class MainActivity : EdgeSwipeBackActivity() {
 
         override fun onBindViewHolder(holder: Holder, position: Int) {
             if (position == 0) return
-            holder.itemView.tag = recommendItems.getOrNull(position - 1)?.title
+            holder.itemView.tag = recommendItems.getOrNull(position - 1)?.let { if (isTvDevice) tvHomeWorkKey(mediaType, it) else it.title }
             bindRecommendCell(holder.itemView as LinearLayout, position - 1)
         }
     }

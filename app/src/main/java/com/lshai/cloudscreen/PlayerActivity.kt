@@ -216,6 +216,12 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private var singleLabel = ""
     private var baseText = ""
     private var pendingSeek = -1L
+    private val tvSeekBurst = TvSeekBurst()
+    private var tvLastActionIndex = 0
+    private var tvCapturedKey = KeyEvent.KEYCODE_UNKNOWN
+    private val tvDirectKeys = mutableSetOf<Int>()
+    private var tvLastInputAt = 0L
+    private val flushTvSeek = Runnable { commitTvSeek() }
     private var hasError = false
     private var errorActions: View? = null
     /** 已经挂上的外挂字幕（每集一份，跟着播放地址存） */
@@ -394,7 +400,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     /** 片尾倒计时：靠轮询播放位置实现，不依赖播放器自己的「播完」时机，切集不会重复触发 */
     private val nextTick = object : Runnable {
         override fun run() {
-            if (sourceSwitchJob == null) {
+            if (sourceSwitchJob == null && (!isTvDevice || !tvSeekBurst.isPending)) {
                 updateNextHint()
                 checkOutroSkip()
                 checkStopAtEpisodeEnd()
@@ -407,7 +413,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private val hideAfterBuffering = Runnable {
         val p = player
         val stillPlaying = p != null && p.isPlaying && p.playbackState == Player.STATE_READY
-        if (!locked && stillPlaying && !isActionBarVisible()) {
+        if (!locked && stillPlaying && !isActionBarVisible() &&
+            (!isTvDevice || SystemClock.uptimeMillis() - tvLastInputAt >= HIDE_UI_DELAY_MS)) {
             progressRow.visibility = View.GONE
             if (::bottomChrome.isInitialized) bottomChrome.visibility = View.GONE
             updateChrome()
@@ -429,8 +436,24 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     }
 
     private val hideActions = Runnable {
-        if (isActionBarVisible()) setActionBarVisible(false)
+        if (isTvDevice && !hasWindowFocus()) return@Runnable
+        closeActionBar()
+    }
+
+    private fun closeActionBar() {
+        handler.removeCallbacks(hideActions)
+        if (isActionBarVisible()) {
+            setActionBarVisible(false)
+            if (isTvDevice && !locked) showProgress()
+        }
         updateChrome()
+    }
+
+    private fun extendActionTimeout() {
+        handler.removeCallbacks(hideActions)
+        if (isActionBarVisible() && hasWindowFocus()) {
+            handler.postDelayed(hideActions, HIDE_ACTIONS_DELAY_MS)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -490,6 +513,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             // 关掉 media3 自带的控制层：它跟我们的底部控制条会叠成两套，
             // 而且它那套样式和全站不一致。进度条的拖动改由下面的 seekBar 自己实现。
             useController = false
+            if (isTvDevice) {
+                isFocusable = true
+                isFocusableInTouchMode = true
+            }
             setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
         }
         root.addView(
@@ -964,6 +991,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         if (!isTvDevice) addLockButton()
 
         setContentView(root)
+        if (isTvDevice) playerView.requestFocus()
         applyPlayerSafeArea(root)
         if (Build.VERSION.SDK_INT >= 33) {
             backGestureCallback = OnBackInvokedCallback { onBackPressed() }.also {
@@ -1024,6 +1052,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
                 exo.addListener((object : Player.Listener {
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        if (isTvDevice) cancelTvSeek()
                         handler.removeCallbacks(retryPlayback)
                         if (sourceSwitchJob != null) return
                         currentIndex = exo.currentMediaItemIndex
@@ -1975,9 +2004,11 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
     private fun setActionBarVisible(visible: Boolean) {
         if (!::actionScroll.isInitialized) return
+        val focusWasInMenu = actionBar.hasFocus()
         actionScroll.visibility = if (visible) View.VISIBLE else View.GONE
         if (!visible) {
             actionBar.clearFocus()
+            if (isTvDevice && focusWasInMenu && !locked && errorActions == null) playerView.requestFocus()
         }
     }
 
@@ -2202,19 +2233,23 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             showProgress()
             return
         }
+        val wasOpen = isActionBarVisible()
         setActionBarVisible(true)
+        if (::bottomChrome.isInitialized) bottomChrome.visibility = View.VISIBLE
         progressRow.visibility = View.VISIBLE
         handler.removeCallbacks(hideUi)
         handler.removeCallbacks(uiTick)
         handler.post(uiTick)
         updateChrome()
-        if (actionBar.childCount > 0) {
+        if (actionBar.childCount > 0 && (!wasOpen || !actionBar.hasFocus())) {
             actionBar.post {
-                actionBar.getChildAt(0).requestFocus()
+                if (isActionBarVisible() && !locked && hasWindowFocus() && !actionBar.hasFocus()) {
+                    val target = actionBar.getChildAt(tvLastActionIndex.coerceIn(0, actionBar.childCount - 1))
+                    if (!target.isShown || !target.isEnabled || !target.requestFocus()) actionBar.getChildAt(0).requestFocus()
+                }
             }
         }
-        handler.removeCallbacks(hideActions)
-        handler.postDelayed(hideActions, HIDE_ACTIONS_DELAY_MS)
+        extendActionTimeout()
     }
 
     private fun hidePlaybackErrorActions() {
@@ -2286,6 +2321,12 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             (v as TextView).setTextColor(
                 if (has) android.graphics.Color.WHITE else 0xFFE5E7EB.toInt(),
             )
+            if (has && isTvDevice && ::actionBar.isInitialized && v.parent === actionBar) {
+                // Do not reopen on destructive or exit actions.
+                val index = actionBar.indexOfChild(v)
+                tvLastActionIndex = if (label in setOf("退出", "锁屏", "重播", "片尾", "上集", "下集")) 0 else index.coerceAtLeast(0)
+                extendActionTimeout()
+            }
         }
         setOnClickListener { onClick() }
         val lp = LinearLayout.LayoutParams(
@@ -3696,6 +3737,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private fun switchEpisode(index: Int, fromOutro: Boolean = false) {
         val p = player ?: return
         if (index !in urls.indices) return
+        if (isTvDevice) cancelTvSeek()
         persistProgress()
         val target = urls[index]
         val resume = resumePositionOf(target, index)
@@ -3752,6 +3794,47 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     }
 
     /* ------------------------------------------------------------ 进度与退出 */
+
+    private fun queueTvSeek(deltaMs: Long) {
+        val p = player ?: return
+        if (sourceSwitchJob != null || !p.isCurrentMediaItemSeekable || p.currentMediaItemIndex != currentIndex) return
+        val now = SystemClock.uptimeMillis()
+        val base = if (pendingSeek >= 0) pendingSeek else p.currentPosition
+        val delay = tvSeekBurst.queue(now, currentUrl(), base, deltaMs, p.duration)
+        pendingSeek = tvSeekBurst.targetMs
+        handler.removeCallbacks(clearPendingSeek)
+        handler.removeCallbacks(flushTvSeek)
+        handler.postDelayed(flushTvSeek, delay)
+        showProgress()
+    }
+
+    private fun commitTvSeek() {
+        handler.removeCallbacks(flushTvSeek)
+        val p = player
+        val target = tvSeekBurst.take(currentUrl())
+        if (target == null || p == null || sourceSwitchJob != null ||
+            p.currentMediaItemIndex != currentIndex || !p.isCurrentMediaItemSeekable) {
+            pendingSeek = -1L
+            return
+        }
+        val duration = p.duration
+        val actual = if (duration > 0) target.coerceIn(0L, duration) else target.coerceAtLeast(0L)
+        pendingSeek = actual
+        p.seekTo(actual)
+        handler.removeCallbacks(clearPendingSeek)
+        handler.postDelayed(clearPendingSeek, 1_500L)
+    }
+
+    private fun cancelTvSeek() {
+        handler.removeCallbacks(flushTvSeek)
+        handler.removeCallbacks(clearPendingSeek)
+        tvSeekBurst.cancel()
+        pendingSeek = -1L
+    }
+
+    private fun remoteSeekBy(deltaMs: Long) {
+        if (isTvDevice) queueTvSeek(deltaMs) else seekBy(deltaMs)
+    }
 
     private fun seekBy(deltaMs: Long) {
         val p = player ?: return
@@ -3821,6 +3904,73 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             )
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!isTvDevice || !::actionScroll.isInitialized) return
+        if (hasFocus) extendActionTimeout() else handler.removeCallbacks(hideActions)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (!isTvDevice) return super.dispatchKeyEvent(event)
+        val code = event.keyCode
+        if (event.action == KeyEvent.ACTION_UP) {
+            val direct = tvDirectKeys.remove(code)
+            if (code == tvCapturedKey) {
+                tvCapturedKey = KeyEvent.KEYCODE_UNKNOWN
+                return true
+            }
+            if (direct) return true
+        }
+        if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
+        if (code == tvCapturedKey && event.repeatCount > 0) return true
+        tvLastInputAt = SystemClock.uptimeMillis()
+        if (locked || errorActions != null) return super.dispatchKeyEvent(event)
+        if (isActionBarVisible()) {
+            extendActionTimeout()
+            when (code) {
+                KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_M -> {
+                    if (event.repeatCount == 0) {
+                        tvCapturedKey = code
+                        closeActionBar()
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    val index = actionBar.indexOfChild(actionBar.findFocus())
+                    val step = if (code == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1
+                    if (index < 0) actionBar.getChildAt(tvLastActionIndex)?.requestFocus()
+                    else {
+                        var i = index + step
+                        while (i in 0 until actionBar.childCount) {
+                            val next = actionBar.getChildAt(i)
+                            if (next.isShown && next.isEnabled && next.isFocusable && next.requestFocus()) break
+                            i += step
+                        }
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_UP -> return true
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    if (!actionBar.hasFocus()) {
+                        actionBar.getChildAt(tvLastActionIndex)?.requestFocus()
+                        tvCapturedKey = code
+                        return true
+                    }
+                }
+            }
+        }
+        // A held OK/menu/back/episode key must not repeatedly trigger a button or toggle playback.
+        if (event.repeatCount > 0 && TvRemoteKeys.isOneShot(code)) return true
+        if (tvSeekBurst.isPending && TvRemoteKeys.isOneShot(code)) commitTvSeek()
+        // With no menu, arrows belong to playback rather than Android focus search.
+        if (!isActionBarVisible() && TvRemoteKeys.isPlaybackKey(code)) {
+            val handled = onKeyDown(code, event)
+            if (handled) tvDirectKeys.add(code)
+            return handled
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         // 手机上只有左侧锁图标能解锁；电视没有触屏，保留返回键解锁。
         if (locked) {
@@ -3846,13 +3996,14 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         }
 
         // 全屏纯净模式：按键先把控制条/操作栏唤出来，本次按键不执行动作（避免全屏时误操作）。
-        if (pureMode && !isActionBarVisible()) {
+        if (pureMode && !isActionBarVisible() && (!isTvDevice || !progressRow.isShown)) {
             when (keyCode) {
                 KeyEvent.KEYCODE_VOLUME_UP,
                 KeyEvent.KEYCODE_VOLUME_DOWN,
                 KeyEvent.KEYCODE_VOLUME_MUTE,
                 -> return super.onKeyDown(keyCode, event)
                 else -> {
+                    if (isTvDevice) tvCapturedKey = keyCode
                     showProgress()
                     if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
                         keyCode == KeyEvent.KEYCODE_MENU ||
@@ -3910,19 +4061,19 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                seekBy(if (event.repeatCount > 0) 15_000L else 10_000L)
+                remoteSeekBy(if (event.repeatCount > 0) 15_000L else 10_000L)
                 true
             }
             KeyEvent.KEYCODE_DPAD_LEFT -> {
-                seekBy(if (event.repeatCount > 0) -15_000L else -10_000L)
+                remoteSeekBy(if (event.repeatCount > 0) -15_000L else -10_000L)
                 true
             }
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                seekBy(30_000L)
+                remoteSeekBy(30_000L)
                 true
             }
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                seekBy(-30_000L)
+                remoteSeekBy(-30_000L)
                 true
             }
             KeyEvent.KEYCODE_MEDIA_NEXT -> {
@@ -3953,6 +4104,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
     private fun exitPlayback() {
         if (isFinishing || isDestroyed) return
+        if (isTvDevice && tvSeekBurst.isPending) commitTvSeek()
         player?.pause()
         persistProgress()
         setResult(RESULT_CANCELED)
@@ -4028,6 +4180,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         } == true
 
     private fun switchPlaybackSource() {
+        if (isTvDevice && tvSeekBurst.isPending) commitTvSeek()
         val p = player ?: return
         if (sourceSwitchJob != null || isFinishing || isDestroyed) return
         val title = seriesName.ifEmpty { parseSeriesName(singleLabel) }
@@ -4275,6 +4428,13 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     }
 
     override fun onStop() {
+        if (isTvDevice) {
+            if (tvSeekBurst.isPending) commitTvSeek()
+            cancelTvSeek()
+            tvDirectKeys.clear()
+            tvCapturedKey = KeyEvent.KEYCODE_UNKNOWN
+            handler.removeCallbacks(hideActions)
+        }
         super.onStop()
         sourceSwitchJob?.cancel()
         handler.removeCallbacks(quotaWatch)
@@ -4312,6 +4472,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         handler.removeCallbacks(retryPlayback)
         handler.removeCallbacks(hideActions)
         handler.removeCallbacks(clearPendingSeek)
+        handler.removeCallbacks(flushTvSeek)
         handler.removeCallbacks(nextTick)
         episodeDialog?.dismiss()
         episodeDialog = null

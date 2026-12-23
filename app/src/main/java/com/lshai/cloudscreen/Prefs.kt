@@ -897,7 +897,7 @@ class Prefs(ctx: Context) {
             arr.put(
                 JSONObject().put("title", d.title)
                     .put("cover", d.cover)
-                    .put("rating", d.rating),
+                    .put("rating", d.rating).put("id", d.subjectId),
             )
         }
         sp.edit()
@@ -918,7 +918,7 @@ class Prefs(ctx: Context) {
                 val d = arr.optJSONObject(i) ?: continue
                 val title = d.optString("title", "")
                 if (title.isEmpty()) continue
-                list.add(DoubanItem(title, d.optString("cover", ""), d.optString("rating", "")))
+                list.add(DoubanItem(title, d.optString("cover", ""), d.optString("rating", ""), d.optString("id", "")))
             }
             if (list.isEmpty()) null else o.optString("type", "tv") to list
         } catch (_: Exception) {

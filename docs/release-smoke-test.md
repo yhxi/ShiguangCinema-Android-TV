@@ -29,3 +29,21 @@ adb shell input keyevent KEYCODE_BACK
 adb shell uiautomator dump /sdcard/shiguang-window.xml
 adb shell cat /sdcard/shiguang-window.xml
 ```
+
+## TV 遥控器自动回归（v1.5.12 起）
+
+`tools/tv-dpad-smoke.py` 仅使用 Python 3 标准库和 ADB，逐步验证首页推荐焦点 → 搜索结果选中 → 详情选集 → 进入播放器 → 返回原集 → 原搜索结果 → 原首页卡片。选中项以 UI hierarchy 的实际 focused/selected 节点为准，不能只因相同标题出现在画面其他位置就算通过。任何一步超时/错焦即停止，不会盲目继续按键。
+
+先在电脑离线执行解析器自测（不使用 ADB）：
+
+```powershell
+python tools/tv-dpad-smoke.py --self-test
+```
+
+真机流程前提：明确授权并已通过 ADB 配对的 Android TV 或 Leanback 模拟器；手动打开应用首页并准备一个唯一名称、已获授权的可控测试片源（不要使用个人观看账户，建议独立测试机）。先记录从当前首页焦点到测试推荐卡、从搜索结果出现到目标卡、从详情到目标集的纯方向键路径；每段逗号分隔，已经选中的段可省略。指定实际设备序列号，禁止测试其他设备。例子中的路径只是演示，需按实际页面调整：
+
+```powershell
+python tools/tv-dpad-smoke.py --serial emulator-5554 --title "Fixture" --episode 2 --home-path DOWN,RIGHT --result-path DOWN --episode-path DOWN,DOWN,RIGHT
+```
+
+脚本不安装 APK、不配对/连接设备、不改服务器或设备设置，不自动选择设备；检查指定序列号、电视特性和前台应用后才发送遥控器事件。播放会像普通观看一样写入该测试机历史。退出返回后应仍停在原选集、原搜索卡和原首页推荐卡；若系统无法暴露 GridView 选中项，脚本失败而非误判，应记录实机结果并检查系统可访问性树。脚本只验证进入 PlayerActivity，不证明视频首帧、实际播放、音画同步或焦点描边视觉；这些须用实体遥控器和已授权可播放测试片源另外检查。未接通已授权 TV 时只能报告解析器自测通过，不能报告真机回归已通过。

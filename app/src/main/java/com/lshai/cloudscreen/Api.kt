@@ -91,7 +91,7 @@ data class VideoInfo(
 
 data class Detail(val episodes: List<String>, val info: VideoInfo, val episodeLabels: List<String> = emptyList())
 
-data class DoubanItem(val title: String, val cover: String, val rating: String)
+data class DoubanItem(val title: String, val cover: String, val rating: String, val subjectId: String = "")
 
 data class SearchResult(val items: List<SearchItem>, val failures: Int, val failedSourceUrls: Set<String> = emptySet())
 
@@ -600,6 +600,7 @@ internal fun parseDouban(root: JSONObject): List<DoubanItem> {
             title = o.optString("title", o.optString("name", "")),
             cover = o.optString("cover", o.optString("pic", o.optString("img", ""))),
             rating = o.optString("rating", o.optString("rate", "")),
+            subjectId = o.optString("id", "").takeUnless { it == "null" }.orEmpty(),
         )
     }
 }
