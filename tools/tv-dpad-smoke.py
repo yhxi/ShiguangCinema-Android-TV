@@ -13,7 +13,7 @@ APP = PACKAGE + "/."
 KEYS = {"UP": "KEYCODE_DPAD_UP", "DOWN": "KEYCODE_DPAD_DOWN",
         "LEFT": "KEYCODE_DPAD_LEFT", "RIGHT": "KEYCODE_DPAD_RIGHT"}
 RESULT = re.compile(r"\d+\s*部\s*·\s*\d+\s*条结果")
-EPISODES = re.compile(r"选择集数")
+EPISODES = re.compile(r"(?:选择集数|选集\s*·\s*共\s*\d+\s*集)")
 HOME = re.compile(r"电视直播")
 
 
@@ -62,7 +62,7 @@ def has_title(items, title):
 
 
 def has_episode(items, number):
-    exact = re.compile(rf"^第\s*{number}\s*集(?:\s*(?:▶|·\s*看过))?$")
+    exact = re.compile(rf"^第\s*{number}\s*集(?:\s*▶)?(?:\s*(?:·\s*)?(?:看过|已看|已看完|未看|看了一半|无记录|进度未知|观看过|未看完|继续看))?$")
     return any(exact.fullmatch(x) for x in items)
 
 
@@ -154,13 +154,16 @@ class Adb:
 def history_screen(root):
     items = labels(root)
     grid = any(n.get("package") == PACKAGE and n.get("class") == "android.widget.GridView"
-               for n in root.iter("node"))
-    return has_title(items, "全部历史") and grid and any(
-        "选中即从上次位置继续播放" in item for item in items)
+               and any(child is not n and child.get("package") == PACKAGE
+                       for child in n.iter("node")) for n in root.iter("node"))
+    title = any(re.fullmatch(r"(?:全部历史(?:\s*·\s*[1-9]\d*\s*部)?|观看历史\s*·\s*[1-9]\d*\s*/\s*[1-9]\d*\s*部)", item)
+                for item in items)
+    return title and grid and any("选中即从上次位置继续播放" in item or "按 OK 继续播放" in item for item in items)
 
 
-def run_history(tv, args):
-    tv.move(args.home_path)
+def run_history(tv, args, first=True):
+    if first:
+        tv.move(args.home_path)
     tv.wait("all-history entry focused",
             lambda xml: home_screen(xml) and has_title(focus_labels(xml), "全部历史"))
     tv.key("KEYCODE_DPAD_CENTER", "MainActivity")
@@ -178,10 +181,19 @@ def run(args):
         raise SmokeError("Specified device is not an Android TV / Leanback emulator")
     tv.guard("MainActivity")
     tv.wait("homepage visible", lambda xml: home_screen(xml))
-    if args.history_only:
-        run_history(tv, args)
-        return
-    tv.move(args.home_path)
+    cycles = getattr(args, "cycles", 1)
+    for cycle in range(cycles):
+        print(f"Cycle {cycle + 1}/{cycles}", flush=True)
+        if args.history_only:
+            run_history(tv, args, first=cycle == 0)
+        else:
+            run_playback_cycle(tv, args, first=cycle == 0)
+    print(f"Completed {cycles} guarded navigation cycle(s).", flush=True)
+
+
+def run_playback_cycle(tv, args, first=True):
+    if first:
+        tv.move(args.home_path)
     tv.wait("home target focused", lambda xml: has_title(focus_labels(xml), args.title))
     tv.key("KEYCODE_DPAD_CENTER", "MainActivity")
     tv.wait("search result page and fixture visible",
@@ -246,7 +258,38 @@ class ParserTests(unittest.TestCase):
 
     def test_exact_episode_number(self):
         self.assertTrue(has_episode(["第 12 集 ▶"], 12))
+        self.assertTrue(has_episode(["第 12 集 · 已看完"], 12))
+        self.assertTrue(has_episode(["第 12 集 ▶\n无记录"], 12))
+        self.assertTrue(has_marker(["选集 · 共 12 集"], EPISODES))
         self.assertFalse(has_episode(["第 12 集 ▶"], 2))
+
+    def test_cycles_stop_after_failure_and_never_repeat_initial_path(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        import contextlib
+        import io
+        tv = Mock()
+        tv.run.side_effect = ["device", "feature:android.software.leanback"]
+        args = SimpleNamespace(adb="adb", serial="fixture", timeout=5, history_only=False, cycles=3)
+        def fail_second(*args, **kwargs):
+            if not kwargs["first"]:
+                raise SmokeError("fixture route failed")
+        with patch(__name__ + ".Adb", return_value=tv), patch(
+            __name__ + ".run_playback_cycle", side_effect=fail_second) as route, contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaises(SmokeError):
+                run(args)
+        self.assertEqual([call.kwargs["first"] for call in route.call_args_list], [True, False])
+
+    def test_real_history_heading_with_count_and_child_required(self):
+        history = self.node(f'<node package="{PACKAGE}" text="观看历史 · 2 / 2 部"/>'
+                            f'<node package="{PACKAGE}" text="按 OK 继续播放 · 长按管理"/>'
+                            f'<node package="{PACKAGE}" class="android.widget.GridView">'
+                            f'<node package="{PACKAGE}" text="Fixture"/></node>')
+        missing = self.node(f'<node package="{PACKAGE}" text="观看历史 · 2 / 2 部"/>'
+                            f'<node package="{PACKAGE}" text="按 OK 继续播放 · 长按管理"/>'
+                            f'<node package="{PACKAGE}" class="android.widget.GridView"/>')
+        self.assertTrue(history_screen(history))
+        self.assertFalse(history_screen(missing))
 
 
     def test_complete_route_and_exact_back_keys(self):
@@ -316,7 +359,8 @@ class ParserTests(unittest.TestCase):
                           f'<node package="{PACKAGE}" text="还没有观看记录。"/>')
         history = self.node(f'<node package="{PACKAGE}" text="全部历史"/>'
                             f'<node package="{PACKAGE}" text="选中即从上次位置继续播放 · 长按"/>'
-                            f'<node package="{PACKAGE}" class="android.widget.GridView"/>')
+                            f'<node package="{PACKAGE}" class="android.widget.GridView">'
+                            f'<node package="{PACKAGE}" text="Fixture"/></node>')
         self.assertFalse(history_screen(home))
         self.assertFalse(history_screen(empty))
         self.assertTrue(history_screen(history))
@@ -342,9 +386,12 @@ def main():
     parser.add_argument("--home-path", type=path_arg, default=[])
     parser.add_argument("--result-path", type=path_arg, default=[])
     parser.add_argument("--episode-path", type=path_arg, default=[])
+    parser.add_argument("--cycles", type=int, default=1, help="Repeat from restored focus, 1–20 cycles; stop on first failed assertion.")
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--adb", default="adb")
     args = parser.parse_args()
+    if not 1 <= args.cycles <= 20:
+        parser.error("Cycles: 1–20")
     if not 5 <= args.timeout <= 180 or (not args.history_only and
             (args.episode is None or args.episode < 1 or not args.title or not args.title.strip())):
         parser.error("Positive episode, nonempty title, timeout 5–180 seconds required")

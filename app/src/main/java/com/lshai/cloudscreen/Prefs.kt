@@ -282,6 +282,30 @@ class Prefs(ctx: Context) {
         return if (k.isEmpty()) 0L else sp.getLong(k, 0L)
     }
 
+
+    /** TV-only playback evidence. Store no raw URL/title/address in the marker key. */
+    internal fun recordTvEpisodeEvidence(url: String, series: String, source: String, vodId: String, observed: TvEpisodeState) {
+        val key = tvEpisodeEvidenceKey(url, series, source, vodId)
+        if (key.isEmpty()) return
+        synchronized(playbackLock) {
+            val previous = TvEpisodeState.values().getOrNull(sp.getInt(key, -1))
+            val evidence = mergeTvEpisodeEvidence(previous, observed)
+            if (evidence != previous) sp.edit().putInt(key, evidence.ordinal).apply()
+        }
+    }
+
+    internal fun tvEpisodeStates(urls: List<String>, series: String, source: String, vodId: String): List<TvEpisodeState> {
+        val matchingHistory = history().filter { h ->
+            normalizeSeries(workProgressSeries(h.seriesTitle.ifEmpty { seriesNameOf(h.title) }, h.year)) == normalizeSeries(series) &&
+                h.sourceUrl.trimEnd('/') == source.trimEnd('/') && h.vodId == vodId
+        }.associateBy { it.playUrl }
+        return urls.map { url ->
+            val key = tvEpisodeEvidenceKey(url, series, source, vodId)
+            val saved = if (key.isEmpty()) null else TvEpisodeState.values().getOrNull(sp.getInt(key, -1))
+            tvEpisodeState(saved, progressOf(url), matchingHistory[url])
+        }
+    }
+
     /** 详情页批量标记已看集数：剧名只归一化一次，长剧不必每集重新跑正则。 */
     fun watchedEpisodes(series: String, urls: List<String>, thresholdMs: Long, episodeNumbers: IntArray = IntArray(0)): BooleanArray {
         val normalized = normalizeSeries(series)
@@ -1171,7 +1195,7 @@ class Prefs(ctx: Context) {
     fun clearAllProgress() = synchronized(playbackLock) {
         playbackRevision++
         val editor = sp.edit()
-        sp.all.keys.filter { it.startsWith("pos:") || it.startsWith("ep:") }.forEach { editor.remove(it) }
+        sp.all.keys.filter { it.startsWith("pos:") || it.startsWith("ep:") || it.startsWith("tv-ep-view:") }.forEach { editor.remove(it) }
         editor.apply()
     }
     /** 首页顶部按钮顺序（id 列表） */

@@ -4296,16 +4296,74 @@ class MainActivity : EdgeSwipeBackActivity() {
         val done: Int,
     )
 
+    // Adult TV-only local view filter. The query never changes the upstream request or
+    // its failure/cache bookkeeping. It stays active while slow sources append results.
+    private var tvResultQuery = ""
+    private val tvLocalResultFilterEnabled: Boolean get() = isTvDevice && childrenSearchOrigin == null
+
+    private fun tvLocalResultFilterLabel(): String =
+        if (tvResultQuery.isBlank()) "结果内筛选" else "筛选：${tvResultQuery.take(8)}"
+
+    private fun updateTvLocalResultFilterUi() {
+        if (!tvLocalResultFilterEnabled || currentScreen != "results") return
+        root.findViewWithTag<Button>("tv-local-result-filter")?.text = tvLocalResultFilterLabel()
+        root.findViewWithTag<TextView>("tv-local-result-summary")?.text =
+            if (tvResultQuery.isBlank()) "确定查看详情 · 长按选择片源"
+            else "本机筛选：$tvResultQuery · ${resultGroups.size} 部" +
+                if (resultGroups.isEmpty()) " · 暂无匹配，可清除筛选" else ""
+    }
+
+    private fun setTvLocalResultFilter(raw: String) {
+        if (!tvLocalResultFilterEnabled || currentScreen != "results") return
+        val query = raw.trim().take(64)
+        if (query == tvResultQuery) return
+        val selected = resultsGrid?.let { grid -> resultGroups.getOrNull(grid.selectedItemPosition)?.first }
+        tvResultQuery = query
+        // An explicit filter supersedes an old saved grid anchor, but retains the same
+        // selected work if it survives; never request focus from the filter controls.
+        navigationAnchors.remove("results")
+        if (updateResultsInPlace()) resultsGrid?.let { grid ->
+            if (!grid.isInTouchMode && resultGroups.isNotEmpty()) {
+                val position = searchSelectionToRestore(selected, resultGroups.map { it.first }, false) ?: 0
+                grid.setSelection(position)
+            }
+        }
+    }
+
+    private fun showTvLocalResultFilter() {
+        val input = field("片名或拼音首字母…", tvResultQuery)
+        input.imeOptions = EditorInfo.IME_ACTION_DONE
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("结果内筛选")
+            .setMessage("只筛选已加载的影片，可输入片名或拼音首字母（如 XN）。不会向片源发送筛选词。")
+            .setView(input)
+            .setPositiveButton("筛选") { _, _ -> setTvLocalResultFilter(input.text.toString()) }
+            .setNeutralButton("清除") { _, _ -> setTvLocalResultFilter("") }
+            .setNegativeButton("取消", null)
+            .create()
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                setTvLocalResultFilter(input.text.toString())
+                dialog.dismiss()
+                true
+            } else false
+        }
+        dialog.show()
+    }
+
     private fun updateSearchStatus() {
         searchStatusView?.text = when {
             searchInProgress -> "已完成 $searchCompletedCount / $searchSourceCount 个片源"
             searchCancelled -> "已取消 · 完成 $searchCompletedCount / $searchSourceCount 个片源"
             searchFailedUrls.isNotEmpty() -> "$searchSourceCount 个片源中 ${searchFailedUrls.size} 个无响应"
+            resultGroups.isEmpty() && tvLocalResultFilterEnabled && tvResultQuery.isNotBlank() ->
+                "已查询 $searchSourceCount 个片源 · 筛选后暂无匹配"
             resultGroups.isEmpty() -> "没有找到匹配作品"
             else -> "已查询 $searchSourceCount 个片源"
         }
         retryFailedButton?.visibility = if (!searchInProgress && searchFailedUrls.isNotEmpty()) View.VISIBLE else View.GONE
         cancelSearchButton?.visibility = if (searchInProgress) View.VISIBLE else View.GONE
+        updateTvLocalResultFilterUi()
     }
 
     private fun cancelActiveSearch() {
@@ -4365,12 +4423,12 @@ class MainActivity : EdgeSwipeBackActivity() {
                 maxLines = 2
                 ellipsize = android.text.TextUtils.TruncateAt.END
             })
-            bar.addView(button("搜索其他影片", primary = true) {
+            bar.addView(button(if (tvLocalResultFilterEnabled) "换片搜索" else "搜索其他影片", primary = true) {
                 if (childrenSearchOrigin != null) showChildSearchInput() else {
-                    val input = field("输入影片名称…", lastSearchKeyword)
-                    AlertDialog.Builder(this).setTitle("搜索影片").setView(input)
-                        .setPositiveButton("搜索") { _, _ -> doSearch(input.text.toString()) }
-                        .setNegativeButton("取消", null).show()
+                    // Reuse the original history/hot/suggestion search surface instead of
+                    // another keyboard-only modal or a second history shortcut.
+                    if (searchInProgress) cancelActiveSearch()
+                    showHome()
                 }
             }, LinearLayout.LayoutParams(-1, dp(48)))
         } else bar.addView(titleView)
@@ -4384,11 +4442,14 @@ class MainActivity : EdgeSwipeBackActivity() {
                 }
                 .show()
         })
+        if (tvLocalResultFilterEnabled) bar.addView(button(tvLocalResultFilterLabel()) {
+            showTvLocalResultFilter()
+        }.apply { tag = "tv-local-result-filter" })
         bar.addView(button(if (childrenSearchOrigin != null) "返回儿童乐园" else "返回推荐") {
             if (searchInProgress) cancelActiveSearch()
             if (childrenSearchOrigin != null) returnToChildrenOrigin() else showRecommend()
         })
-        if (!isTvDevice || childrenSearchOrigin == null) bar.addView(button(if (isTvDevice) "热门与历史搜索" else "重新搜索") {
+        if (!isTvDevice) bar.addView(button("重新搜索") {
             if (childrenSearchOrigin != null) showChildSearchInput() else {
                 if (searchInProgress) cancelActiveSearch()
                 showHome()
@@ -4440,7 +4501,13 @@ class MainActivity : EdgeSwipeBackActivity() {
             }, LinearLayout.LayoutParams(dp(sideWidth), -1))
             split.addView(tvContent, LinearLayout.LayoutParams(0, -1, 1f))
             tvContent.addView(titleView)
-            tvContent.addView(hintText("确定查看详情 · 长按选择片源"))
+            tvContent.addView(hintText("确定查看详情 · 长按选择片源").apply {
+                if (tvLocalResultFilterEnabled) {
+                    tag = "tv-local-result-summary"
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+            })
             col.addView(split, LinearLayout.LayoutParams(-1, 0, 1f))
         } else {
             col.addView(hScroll(bar))
@@ -4485,6 +4552,7 @@ class MainActivity : EdgeSwipeBackActivity() {
 
         resultsGrid = grid
         setScreen(col, focusFirst = !gridHadFocus && prevFocusLabel == null && !(fromDetail && isTvDevice))
+        updateTvLocalResultFilterUi()
         if (searchInProgress) searchResultsEpoch = screenEpoch
         val restoredResultNavigation = trackNavigationGrid(grid) { resultGroups.map { it.first } }
         if (isTvDevice && !restoredResultNavigation && !keepSelection && !fromDetail && resultGroups.isNotEmpty()) {
@@ -4513,7 +4581,9 @@ class MainActivity : EdgeSwipeBackActivity() {
      */
     private fun applyResultsData(preserveOrder: Boolean = false): Int {
         val previousOrder = if (preserveOrder) resultGroups.map { it.first } else emptyList()
-        val visible = if (sourceFilter.isEmpty()) {
+        val visible = if (tvLocalResultFilterEnabled) {
+            filterLoadedTvSearchResults(lastResults, sourceFilter, tvResultQuery, initialsCache)
+        } else if (sourceFilter.isEmpty()) {
             lastResults
         } else {
             lastResults.filter { it.sourceName == sourceFilter }
@@ -4937,7 +5007,10 @@ class MainActivity : EdgeSwipeBackActivity() {
         col.addView(topBar())
         // 同页筛选保留尚未提交的输入。不能直接 setText：布局前控件宽度是 0，
         // 会算出横向滚动偏移、把开头一两个字裁掉 —— field() 里已经处理了这个时序坑。
-        val keywordField = field("输入影片名称…", homeKeyword)
+        val keywordField = field(
+            if (isTvDevice && childrenSearchOrigin == null) "输入片名或首字母选联想…" else "输入影片名称…",
+            homeKeyword,
+        )
         homeKeywordField = keywordField
         keywordField.imeOptions = EditorInfo.IME_ACTION_SEARCH
         keywordField.addTextChangedListener(object : android.text.TextWatcher {
@@ -4972,6 +5045,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         // ── 最近搜索：搜过就常驻显示（电视上打字太难，重搜一部片子该是一次点击的事）──
         // 点词条直接重搜；右上角「清空」带确认。整卡在打字联想时收起（refreshSearchBody）。
         val history = prefs.searchHistory()
+        var tvRecentStart: View? = null
         if (history.isNotEmpty()) {
             val card = panelCard()
             card.addView(
@@ -4988,7 +5062,11 @@ class MainActivity : EdgeSwipeBackActivity() {
                 },
             )
             val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            history.forEach { kw -> chipRow.addView(chip(kw) { doSearch(kw) }) }
+            history.forEach { kw ->
+                val choice = chip(kw) { doSearch(kw) }
+                if (tvRecentStart == null) tvRecentStart = choice
+                chipRow.addView(choice)
+            }
             card.addView(hScroll(chipRow).apply { setPadding(0, dp(6), 0, 0) })
             val box = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -5154,9 +5232,28 @@ class MainActivity : EdgeSwipeBackActivity() {
         // 结果列表在本方法后面才创建，这里最后再同步一次联想/榜单的显隐
         refreshSearchBody()
 
-        setScreen(col)
+        // TV users can select their most recent keyword (or an already-visible hot
+        // chip) with one OK press, without bringing up the keyboard on page entry.
+        // Leave the existing text/initial suggestions and mobile focus path untouched.
+        val tvQuickStart = if (isTvDevice && childrenSearchOrigin == null && clearKeyword && !keepKeywordFocus) {
+            tvRecentStart ?: hotChipRows.entries.firstNotNullOfOrNull { (label, row) ->
+                if (homeHotSection?.visibility == View.VISIBLE && hotBoxes[label]?.visibility == View.VISIBLE)
+                    firstFocusable(row) else null
+            }
+        } else null
+        if (tvQuickStart != null) {
+            // Prevent default focus on EditText from opening the IME before we can focus a chip.
+            keywordField.isFocusableInTouchMode = false
+            keywordField.isFocusable = false
+        }
+        setScreen(col, focusFirst = tvQuickStart == null)
+        if (tvQuickStart != null) {
+            val focused = tvQuickStart.requestFocus()
+            keywordField.isFocusable = true
+            keywordField.isFocusableInTouchMode = true
+            if (!focused) keywordField.requestFocus()
         // 重建前焦点在输入框上就还给输入框（光标位置由 field() 回填文字时一并处理）
-        if (clearKeyword || keepKeywordFocus || lastResults.isEmpty()) {
+        } else if (clearKeyword || keepKeywordFocus || lastResults.isEmpty()) {
             keywordField.requestFocus()
         } else {
             listView.requestFocus()
@@ -5201,7 +5298,10 @@ class MainActivity : EdgeSwipeBackActivity() {
         val previousFailures = if (retryFailed) searchFailedUrls - sources.map { it.url }.toSet() else emptySet()
         val effectiveKeyword = if (retryFailed) searchRetryKeyword.ifBlank { kw } else kw
         if (!retryFailed) {
-            if (!restorePosition) navigationAnchors.remove("results")
+            if (!restorePosition) {
+                navigationAnchors.remove("results")
+                tvResultQuery = ""
+            }
             searchSourceCount = sources.size
             searchFailedUrls = emptySet()
             searchRetryKeyword = kw
@@ -5679,6 +5779,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         val episodeNumbers = detail.episodeLabels.map(::sourceEpisodeNumber).toIntArray()
         val series = workProgressSeries(progressKey, detail.info.year.ifBlank { item.year })
         val watched = prefs.watchedEpisodes(series, detail.episodes, marked, episodeNumbers)
+        val episodeStates = if (isTvDevice) prefs.tvEpisodeStates(detail.episodes, series, item.sourceUrl, item.vodId) else emptyList()
         val recent = prefs.history().firstOrNull { entry ->
             entry.playUrl in detail.episodes || normalizeSeries(workProgressSeries(entry.seriesTitle.ifEmpty { historyTitle(entry) }, entry.year)) ==
                 normalizeSeries(series)
@@ -5709,8 +5810,12 @@ class MainActivity : EdgeSwipeBackActivity() {
         }
         // 看剧最容易问的两件事：我上次看到哪了、这部还剩多少
         val watchedCount = watched.count { it }
-        if (watchedCount > 0) {
-            (if (isTvDevice) info else col).addView(hintText("看过 $watchedCount / ${detail.episodes.size} 集"))
+        if (isTvDevice) {
+            val done = episodeStates.count { it == TvEpisodeState.FINISHED }
+            val partial = episodeStates.count { it == TvEpisodeState.PARTIAL }
+            info.addView(hintText("已看 " + done + " 集 · 未看完 " + partial + " 集（无记录不代表未看）"))
+        } else if (watchedCount > 0) {
+            col.addView(hintText("看过 $watchedCount / " + detail.episodes.size + " 集"))
         }
 
         // 收藏：只记「加入时这部剧共几集」，之后集数变多就说明更新了（纯本地比对）
@@ -5771,7 +5876,9 @@ class MainActivity : EdgeSwipeBackActivity() {
                 }
                 // CMS 的集数标题常常带一段哈希（第1集$4ad62e），这里只保留序号
                 val number = episodeNumbers.getOrElse(position) { 0 }.takeIf { it > 0 } ?: (position + 1)
+                val state = episodeStates.getOrNull(position)
                 tv.text = when {
+                    state != null -> "第 " + number + " 集" + if (position == lastIdx) " ▶\n" + state.label else "\n" + state.label
                     position == lastIdx -> "第 $number 集 ▶"
                     watched[position] -> "第 $number 集 · 看过"
                     else -> "第 $number 集"
@@ -5779,7 +5886,10 @@ class MainActivity : EdgeSwipeBackActivity() {
                 tv.setTextColor(
                     when {
                         position == lastIdx -> 0xFFD9F5A9.toInt()
-                        watched[position] -> 0xFF8FD3A8.toInt()
+                        state == TvEpisodeState.FINISHED -> 0xFF8FD3A8.toInt()
+                        state == TvEpisodeState.PARTIAL -> 0xFFFFD68B.toInt()
+                        state == TvEpisodeState.UNWATCHED -> 0xFFB7D6FF.toInt()
+                        state == null && watched[position] -> 0xFF8FD3A8.toInt()
                         else -> TEXT_COLOR
                     },
                 )
@@ -5797,10 +5907,26 @@ class MainActivity : EdgeSwipeBackActivity() {
             addView(col)
         }
         detailsRoot.addView(headerScroll, LinearLayout.LayoutParams(-1, 0, if (isTvDevice) 1.4f else 1f))
-        if (isTvDevice) detailsRoot.addView(titleText("选集 · 共 ${detail.episodes.size} 集", 20f).apply {
-            setPadding(pagePad(56), dp(8), pagePad(56), dp(6))
-            setTypeface(null, Typeface.BOLD)
-        })
+        if (isTvDevice) {
+            val episodeBar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(pagePad(56), dp(4), pagePad(56), dp(4))
+            }
+            episodeBar.addView(titleText("选集 · 共 " + detail.episodes.size + " 集", 20f).apply {
+                setTypeface(null, Typeface.BOLD)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            tvEpisodeJump(episodeStates)?.let { target ->
+                episodeBar.addView(button(target.label) {
+                    if (target.index in detail.episodes.indices) {
+                        epGrid.requestFocus()
+                        epGrid.setSelection(target.index)
+                        epGrid.post { if (currentScreen == "detail" && epGrid.isAttachedToWindow) epGrid.setSelection(target.index) }
+                    }
+                })
+            }
+            detailsRoot.addView(episodeBar)
+        }
         detailsRoot.addView(epGrid, LinearLayout.LayoutParams(-1, 0, 1f))
         setScreen(detailsRoot, focusFirst = !isTvDevice)
         // 直接定位到上次看到的那一集附近，不用手动滑到第 800 格

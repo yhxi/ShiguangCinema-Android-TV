@@ -243,6 +243,16 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private var subtitleMime = ""
     private var subtitleName = ""
     private var aspectMode = 0
+    // Local TV preferences only; a source/VOD identity prevents same-title collisions.
+    private var tvWorkKey: String? = null
+    private var tvWorkSpeed = 1f
+    private var tvWorkAspect = 0
+    private var tvSubtitleChoice = TvSubtitleChoice()
+    private var tvManuallySelectedTextUrl: String? = null
+    private var tvSubtitleSize = 0
+    private var tvSubtitleBackground = -1
+    private var tvSubtitleOffset = 0
+    private val tvPlayerPrefs by lazy { getSharedPreferences("tv_player_work_v1", MODE_PRIVATE) }
     /** 选集面板（同一时间只会有一个） */
     private var episodeDialog: Dialog? = null
 
@@ -252,6 +262,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private var epFocusColumn = 0
     private var epPage = 0
     private var epPageCount = 1
+    private var tvPickerStates: List<TvEpisodeState> = emptyList()
     private var epColumns = 5
     private var epRowHeight = 0
     private var epGridBox: LinearLayout? = null
@@ -518,6 +529,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         sourceName = intent.getStringExtra(EXTRA_SOURCE_NAME).orEmpty()
         seriesTitle = seriesName.ifEmpty { singleLabel }
         coverUrl = intent.getStringExtra(EXTRA_COVER).orEmpty()
+        if (isTvDevice) loadTvPlayerSettings()
         loadSubtitleForCurrent()
 
         // 恢复上次调好的亮度：窗口级亮度只对当前窗口有效，不主动恢复就会退回系统亮度，
@@ -549,6 +561,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        if (isTvDevice) {
+            applyAspect(tvWorkAspect)
+            applyTvSubtitleStyle()
+        }
         // 画面手势（手机）：
         //   · 轻点中间竖带 → 播放/暂停
         //   · 轻点左右 → 唤出/收起控制条
@@ -1144,7 +1160,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                             .mediaItem.localConfiguration?.uri?.toString()
                     }
                 })
-                exo.setPlaybackSpeed(prefs.playbackSpeed)
+                exo.setPlaybackSpeed(configuredSpeed())
                 exo.pauseAtEndOfMediaItems = (isTvDevice && tvForeground) || !prefs.autoNext
 
                 exo.addListener((object : Player.Listener {
@@ -1153,6 +1169,9 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                         handler.removeCallbacks(retryPlayback)
                         if (sourceSwitchJob != null) return
                         val previousIndex = currentIndex
+                        if (isTvDevice && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previousIndex != exo.currentMediaItemIndex) {
+                            markTvEpisodeFinished(previousIndex)
+                        }
                         currentIndex = exo.currentMediaItemIndex
                         if (isTvDevice && previousIndex != currentIndex) resetAutoNextState()
                         if (recoveryPoint?.matches(currentUrl(), currentIndex) != true) {
@@ -1224,6 +1243,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                             handler.postDelayed(hideAfterBuffering, 3_000L)
                         }
                         if (playbackState == Player.STATE_ENDED && sourceSwitchJob == null) {
+                            if (isTvDevice && currentIndex == exo.currentMediaItemIndex) markTvEpisodeFinished(currentIndex)
                             rememberCurrentPlaybackSource()
                             prefs.clearProgress(currentUrl())
                             // 跨源那份也要清，否则换源重看会从片尾开始
@@ -1238,6 +1258,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
                     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                         if (isTvDevice && !playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                            if (sourceSwitchJob == null && currentIndex == exo.currentMediaItemIndex) markTvEpisodeFinished(currentIndex)
                             val item = tvCurrentItem()
                             handler.post { requestTvNext(item) }
                         }
@@ -1325,7 +1346,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                                     }
 
                     override fun onTracksChanged(tracks: Tracks) {
-                                    }
+                        if (isTvDevice && sourceSwitchJob == null) applyTvSubtitleChoice(exo, tracks)
+                    }
                 }).also { activityPlayerListener = it })
 
                 ChildrenQuota.attach(this, exo, isChildPlayback(), seriesTitle.ifEmpty { singleLabel })
@@ -1343,8 +1365,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         if (prefs.backgroundPlay) startBackgroundService()
 
         updateSpeedAction()
-        if (kotlin.math.abs(prefs.playbackSpeed - 1f) > 0.01f) {
-            toast("当前倍速 ${speedLabel(prefs.playbackSpeed)}（在上键菜单里可改回 X1.00）")
+        if (kotlin.math.abs(configuredSpeed() - 1f) > 0.01f) {
+            toast("当前倍速 ${speedLabel(configuredSpeed())}（在上键菜单里可改回 X1.00）")
         }
         handler.postDelayed(saveTick, SAVE_INTERVAL_MS)
         updatePlayPauseIcon()
@@ -2235,7 +2257,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private fun endBoost() {
         if (!boosting) return
         boosting = false
-        player?.setPlaybackSpeed(prefs.playbackSpeed)
+        player?.setPlaybackSpeed(configuredSpeed())
         handler.removeCallbacks(hideGestureHud)
         handler.postDelayed(hideGestureHud, 400)
         updateSpeedAction()
@@ -2374,13 +2396,16 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 "speed" -> "播放倍速"
                 "quality" -> "清晰度"
                 "subtitle" -> "字幕"
+                "subtitleSize" -> "字幕大小"
+                "subtitleBackground" -> "字幕背景"
+                "subtitleOffset" -> "字幕位置"
                 else -> "快捷设置"
             }
             when (next) {
                 "speed" -> {
                     val current = p.playbackParameters.speed
                     for (value in listOf(.5f, .75f, 1f, 1.25f, 1.5f, 2f)) addRow(speedLabel(value), kotlin.math.abs(current - value) < .01f) {
-                        p.setPlaybackSpeed(value); prefs.playbackSpeed = value; updateSpeedAction(); render("main")
+                        p.setPlaybackSpeed(value); saveTvSpeed(value); updateSpeedAction(); render("main")
                     }
                 }
                 "quality" -> {
@@ -2395,9 +2420,16 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 "subtitle" -> {
                     val groups = p.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
                     val disabled = p.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
-                    addRow("关闭字幕", disabled || groups.none { it.isSelected }) {
+                    addRow("关闭字幕", disabled) {
+                        saveTvSubtitleChoice(TvSubtitleChoice(off = true))
                         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                        render("main")
+                    }
+                    addRow("自动选择字幕", !disabled && tvSubtitleChoice == TvSubtitleChoice()) {
+                        saveTvSubtitleChoice(TvSubtitleChoice())
+                        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                            .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
                         render("main")
                     }
                     groups.forEach { g ->
@@ -2407,6 +2439,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                             val name = listOfNotNull(f.label?.takeIf { it.isNotBlank() }, f.language?.takeIf { it.isNotBlank() && it != "und" })
                                 .joinToString(" · ").ifBlank { "字幕 ${i + 1}" }
                             addRow(name, !disabled && g.isTrackSelected(i)) {
+                                rememberTvTrack(g.getTrackFormat(i))
                                 p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                                     .setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, i)).build()
@@ -2414,12 +2447,33 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                             }
                         }
                     }
+                    addRow("字幕大小") { render("subtitleSize") }
+                    addRow("字幕背景透明度") { render("subtitleBackground") }
+                    addRow("字幕底部位置") { render("subtitleOffset") }
                     addRow("外挂字幕…") { dialog.dismiss(); showSubtitleMenu() }
+                }
+                "subtitleSize" -> {
+                    listOf("默认", "小", "中", "大", "特大").forEachIndexed { i, label ->
+                        addRow(label, tvSubtitleSize == i) { tvSubtitleSize = i; saveTvSubtitleStyle(); render("subtitle") }
+                    }
+                }
+                "subtitleBackground" -> {
+                    listOf("默认", "透明（100%）", "半透明（50%）", "不透明（0%）").forEachIndexed { i, label ->
+                        addRow(label, tvSubtitleBackground == i - 1) { tvSubtitleBackground = i - 1; saveTvSubtitleStyle(); render("subtitle") }
+                    }
+                }
+                "subtitleOffset" -> {
+                    listOf("默认", "靠底", "稍高", "更高").forEachIndexed { i, label ->
+                        addRow(label, tvSubtitleOffset == i) { tvSubtitleOffset = i; saveTvSubtitleStyle(); render("subtitle") }
+                    }
                 }
                 else -> {
                     addRow("倍速    ${speedLabel(p.playbackParameters.speed)}", preferredMainRow == "speed") { render("speed") }
                     addRow("清晰度    ${currentQualityLabel()}", preferredMainRow == "quality") { render("quality") }
                     addRow("字幕    ${subtitleStatus()}", preferredMainRow == "subtitle") { render("subtitle") }
+                    addRow("恢复本片默认播放设置") {
+                        resetTvWorkSettings(p); render("main")
+                    }
                     addRow("关闭快捷设置") { dialog.dismiss() }
                 }
             }
@@ -2469,7 +2523,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             "从头重播",
             "上一集",
             "下一集",
-            "倍速：${speedLabel(prefs.playbackSpeed)}",
+            "倍速：${speedLabel(configuredSpeed())}",
             "解码方式：${decodeLabel()}",
             "显示比例",
             "音轨 / 字幕",
@@ -2831,6 +2885,120 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     }
 
     /** 倍速显示成 X1.00 这种形式（大写 X + 两位小数） */
+    private fun loadTvPlayerSettings() {
+        tvWorkKey = tvPlaybackWorkKey(seriesName.ifBlank { singleLabel }, workYear, workType, sourceUrl, vodId, currentUrl())
+        val key = tvWorkKey
+        tvWorkSpeed = key?.let { tvPlayerPrefs.getFloat("$it.speed", prefs.playbackSpeed) } ?: prefs.playbackSpeed
+        tvWorkSpeed = tvWorkSpeed.takeIf { it.isFinite() && it in .5f..2f } ?: 1f
+        tvWorkAspect = key?.let { tvPlayerPrefs.getInt("$it.aspect", 0).coerceIn(0, 2) } ?: 0
+        tvSubtitleChoice = key?.let {
+            TvSubtitleChoice(tvPlayerPrefs.getBoolean("$it.sub.off", false),
+                tvPlayerPrefs.getString("$it.sub.lang", null), tvPlayerPrefs.getString("$it.sub.label", null))
+        } ?: TvSubtitleChoice()
+        tvSubtitleSize = tvPlayerPrefs.getInt("style.size", 0).coerceIn(0, 4)
+        tvSubtitleBackground = tvPlayerPrefs.getInt("style.background", -1).coerceIn(-1, 2)
+        tvSubtitleOffset = tvPlayerPrefs.getInt("style.offset", 0).coerceIn(0, 3)
+    }
+
+    /** A successfully verified same-work switch keeps the current preference under its new provider identity. */
+    private fun rememberVerifiedTvWorkIdentity() {
+        if (!isTvDevice || sourceUrl.isBlank() || vodId.isBlank()) return
+        val verifiedKey = tvPlaybackWorkKey(seriesName.ifBlank { singleLabel }, workYear, workType, sourceUrl, vodId, currentUrl()) ?: return
+        if (verifiedKey == tvWorkKey) return
+        tvWorkKey = verifiedKey
+        tvPlayerPrefs.edit()
+            .putFloat("$verifiedKey.speed", tvWorkSpeed)
+            .putInt("$verifiedKey.aspect", tvWorkAspect)
+            .putBoolean("$verifiedKey.sub.off", tvSubtitleChoice.off)
+            .putString("$verifiedKey.sub.lang", tvSubtitleChoice.language)
+            .putString("$verifiedKey.sub.label", tvSubtitleChoice.label)
+            .apply()
+    }
+
+    private fun configuredSpeed(): Float = if (isTvDevice) tvWorkSpeed else prefs.playbackSpeed
+
+    private fun saveTvSpeed(value: Float) {
+        tvWorkSpeed = value
+        tvWorkKey?.let { tvPlayerPrefs.edit().putFloat("$it.speed", value).apply() }
+    }
+
+    private fun saveTvSubtitleChoice(choice: TvSubtitleChoice) {
+        tvSubtitleChoice = choice
+        tvManuallySelectedTextUrl = null
+        tvWorkKey?.let {
+            tvPlayerPrefs.edit().putBoolean("$it.sub.off", choice.off)
+                .putString("$it.sub.lang", choice.language).putString("$it.sub.label", choice.label).apply()
+        }
+    }
+
+    private fun rememberTvTrack(format: Format) {
+        // External files stay per-media-url under the existing SAF flow, not per work.
+        val external = subtitleUri.isNotEmpty() &&
+            (format.label == subtitleName.ifBlank { "外挂字幕" } || format.label == null)
+        saveTvSubtitleChoice(if (external) TvSubtitleChoice() else tvTrackChoice(format.language, format.label))
+        tvManuallySelectedTextUrl = player?.currentMediaItem?.localConfiguration?.uri?.toString()
+    }
+
+    private fun applyTvSubtitleChoice(p: ExoPlayer, tracks: Tracks) {
+        val choice = tvSubtitleChoice
+        val playingUrl = p.currentMediaItem?.localConfiguration?.uri?.toString()
+        if (tvManuallySelectedTextUrl != null && tvManuallySelectedTextUrl == playingUrl) return
+        tvManuallySelectedTextUrl = null
+        if (choice == TvSubtitleChoice()) return
+        val old = p.trackSelectionParameters
+        val builder = old.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, choice.off)
+        if (!choice.off) {
+            val currentHasExternal = prefs.subtitleOf(p.currentMediaItem?.localConfiguration?.uri?.toString().orEmpty()).isNotEmpty()
+            // Let the existing per-episode external configuration win.
+            if (currentHasExternal) return
+            val candidates = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { g ->
+                (0 until g.length).filter { g.isTrackSupported(it) }.map { g to it }
+            }
+            val match = candidates.singleOrNull { (g, index) ->
+                val f = g.getTrackFormat(index)
+                tvTrackChoice(f.language, f.label) == choice
+            }
+            if (match != null) builder.setOverrideForType(TrackSelectionOverride(match.first.mediaTrackGroup, match.second))
+            else builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        } else builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        val next = builder.build()
+        if (next != old) p.trackSelectionParameters = next
+    }
+
+    private fun resetTvWorkSettings(p: ExoPlayer) {
+        tvWorkKey?.let {
+            tvPlayerPrefs.edit().remove("$it.speed").remove("$it.aspect").remove("$it.sub.off")
+                .remove("$it.sub.lang").remove("$it.sub.label").apply()
+        }
+        tvWorkSpeed = prefs.playbackSpeed
+        tvWorkAspect = 0
+        tvSubtitleChoice = TvSubtitleChoice()
+        tvManuallySelectedTextUrl = null
+        p.setPlaybackSpeed(configuredSpeed())
+        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
+        applyAspect(0)
+        updateSpeedAction()
+    }
+
+    private fun saveTvSubtitleStyle() {
+        tvPlayerPrefs.edit().putInt("style.size", tvSubtitleSize)
+            .putInt("style.background", tvSubtitleBackground).putInt("style.offset", tvSubtitleOffset).apply()
+        applyTvSubtitleStyle()
+    }
+
+    private fun applyTvSubtitleStyle() {
+        val view = playerView.subtitleView ?: return
+        view.setApplyEmbeddedFontSizes(tvSubtitleSize == 0)
+        view.setFractionalTextSize(floatArrayOf(.0533f, .042f, .0533f, .067f, .082f)[tvSubtitleSize])
+        view.setBottomPaddingFraction(floatArrayOf(.08f, .04f, .14f, .20f)[tvSubtitleOffset])
+        view.setApplyEmbeddedStyles(tvSubtitleBackground == -1)
+        val style = if (tvSubtitleBackground == -1) androidx.media3.ui.CaptionStyleCompat.DEFAULT else
+            androidx.media3.ui.CaptionStyleCompat(Color.WHITE, intArrayOf(0x00000000, 0x80000000.toInt(), Color.BLACK)[tvSubtitleBackground],
+                Color.TRANSPARENT, androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK, null)
+        view.setStyle(style)
+    }
+
     private fun speedLabel(v: Float): String =
         "X" + String.format(java.util.Locale.US, "%.2f", v)
 
@@ -2847,13 +3015,13 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     }
 
     private fun updateSpeedAction() {
-        val s = player?.playbackParameters?.speed ?: prefs.playbackSpeed
+        val s = player?.playbackParameters?.speed ?: configuredSpeed()
         if (::speedActionBtn.isInitialized) speedActionBtn.text = "倍速 " + speedLabel(s)
         speedBarBtn?.text = speedButtonLabel(s)
     }
 
     /** 底部一级菜单上的倍速标签：1.0 倍时只写「倍速」，别的时候带上当前倍速 */
-    private fun speedButtonLabel(speed: Float = player?.playbackParameters?.speed ?: prefs.playbackSpeed): String =
+    private fun speedButtonLabel(speed: Float = player?.playbackParameters?.speed ?: configuredSpeed()): String =
         if (kotlin.math.abs(speed - 1f) < 0.01f) "倍速" else "倍速 " + speedLabel(speed)
 
     private fun showSpeedMenu() {
@@ -2897,6 +3065,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         playerDialogBuilder()
             .setTitle("显示比例")
             .setSingleChoiceItems(names, aspectMode) { d, which ->
+                if (isTvDevice) {
+                    tvWorkAspect = which
+                    tvWorkKey?.let { tvPlayerPrefs.edit().putInt("$it.aspect", which).apply() }
+                }
                 applyAspect(which)
                 d.dismiss()
             }
@@ -2964,7 +3136,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
     private fun exitPureFullscreen() {
         pureMode = false
-        applyAspect(0)
+        applyAspect(if (isTvDevice) tvWorkAspect else 0)
         showProgress()
         toast("已退出全屏")
     }
@@ -3354,6 +3526,13 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             return
         }
         prefs.saveSubtitle(currentUrl(), uri.toString(), name, mime)
+        if (isTvDevice) {
+            saveTvSubtitleChoice(TvSubtitleChoice())
+            player?.let { p ->
+                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
+            }
+        }
         loadSubtitleForCurrent()
         toast("已挂载：$name，正在生效…")
         applySubtitleNow()
@@ -3464,10 +3643,14 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 val o = opts[which]
                 val b = p.trackSelectionParameters.buildUpon()
                 if (o.disableText) {
+                    if (isTvDevice) saveTvSubtitleChoice(TvSubtitleChoice(off = true))
                     b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 } else {
                     val g = o.group ?: return@setItems
-                    if (g.type == C.TRACK_TYPE_TEXT) b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    if (g.type == C.TRACK_TYPE_TEXT) {
+                        if (isTvDevice) rememberTvTrack(g.getTrackFormat(o.trackIndex))
+                        b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    }
                     b.setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, o.trackIndex))
                 }
                 p.trackSelectionParameters = b.build()
@@ -3969,12 +4152,13 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             setPadding(0, 0, 0, dp(10))
         })
         if (isTvDevice) content.addView(TextView(this).apply {
-            text = "浅绿底：当前播放   ·   深绿底：有观看记录   ·   亮色描边：遥控器选中"
+            text = "浅绿底：当前播放   ·   已看：播完   ·   未看完：有进度   ·   无记录≠未看"
             setTextColor(0xFFB4D9CC.toInt())
             setTextSize(14f)
             setPadding(0, 0, 0, dp(12))
         })
 
+        tvPickerStates = if (isTvDevice) tvPickerEpisodeStates() else emptyList()
         epColumns = columns
         epRowHeight = rowHeight
         epPageCount = (urls.size + epPageSize - 1) / epPageSize
@@ -4030,6 +4214,15 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
         // 只有一页时不必占用视线
+        if (isTvDevice) {
+            // Only move the focus; clicking the highlighted episode is still required to play.
+            val jump = tvEpisodeJump(tvPickerStates, currentIndex)
+            if (jump != null) content.addView(pagerButton(jump.label) {
+                val target = tvEpisodeJump(tvPickerStates, currentIndex)
+                if (target != null) focusTvEpisodeIndex(target.index)
+                else toast("没有可定位的集数")
+            }, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(8) })
+        }
         pagerRow.visibility = if (epPageCount > 1) View.VISIBLE else View.GONE
         content.addView(pagerRow)
 
@@ -4120,6 +4313,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         val start = epPage * epPageSize
         val end = minOf(start + epPageSize, urls.size)
         val marked = prefs.resumeThresholdSeconds * 1000L
+        val states = tvPickerStates
         (start until end).chunked(epColumns).forEach { rowIndices ->
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             rowIndices.forEach { idx ->
@@ -4127,11 +4321,12 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 // 「看过」= 这一集有超过续播阈值的进度记录，在千集长剧里非常实用
                 val watched = !isCurrent && prefs.resumeEnabled &&
                     prefs.progressOf(urls[idx]) > marked
+                val state = states.getOrNull(idx)
                 val cell = TextView(this).apply {
-                    text = if (watched) "${idx + 1}·" else "${idx + 1}"
+                    text = if (state != null) (idx + 1).toString() + "\n" + state.label else if (watched) (idx + 1).toString() + "·" else (idx + 1).toString()
                     tag = idx
                     gravity = Gravity.CENTER
-                    setTextSize(if (isTvDevice) 18f else 15f)
+                    setTextSize(if (isTvDevice) 14f else 15f)
                     isFocusable = true
                     isFocusableInTouchMode = true
                     layoutParams = LinearLayout.LayoutParams(0, dp(if (isTvDevice) 58 else 46), 1f).apply {
@@ -4141,10 +4336,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                         switchEpisode(idx)
                         episodeDialog?.dismiss()
                     }
-                    styleEpisodeCell(this, isCurrent, watched, false)
+                    styleEpisodeCell(this, isCurrent, watched, false, state)
                     setOnFocusChangeListener { v, hasFocus ->
                         if (hasFocus) epFocusColumn = (idx - start) % epColumns
-                        styleEpisodeCell(v as TextView, isCurrent, watched, hasFocus)
+                        styleEpisodeCell(v as TextView, isCurrent, watched, hasFocus, state)
                     }
                 }
                 if (isCurrent) epCurrentCell = cell
@@ -4181,6 +4376,20 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             val idx = (target?.tag as? Int) ?: (epPage * epPageSize)
             val rowInPage = ((idx - epPage * epPageSize) / epColumns).coerceAtLeast(0)
             epScroll?.scrollTo(0, maxOf(0, rowInPage * epRowHeight - epRowHeight * 2))
+        }
+    }
+
+    private fun focusTvEpisodeIndex(index: Int) {
+        if (index !in urls.indices) return
+        epPage = index / epPageSize
+        renderEpisodePage()
+        val offset = index - epPage * epPageSize
+        val targetRow = offset / epColumns
+        val targetCol = offset % epColumns
+        epContent?.post {
+            val row = epGridBox?.getChildAt(targetRow) as? ViewGroup
+            (row?.getChildAt(targetCol) as? TextView)?.requestFocus()
+            epScroll?.scrollTo(0, maxOf(0, targetRow * epRowHeight - epRowHeight * 2))
         }
     }
 
@@ -4228,23 +4437,29 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     }
 
     /** 一格选集按钮的三态样式：当前集浅绿底、「看过」暗绿底、焦点白框 + 轻微放大 */
-    private fun styleEpisodeCell(cell: TextView, isCurrent: Boolean, watched: Boolean, focused: Boolean) {
+    private fun styleEpisodeCell(cell: TextView, isCurrent: Boolean, watched: Boolean, focused: Boolean, state: TvEpisodeState? = null) {
         cell.background = GradientDrawable().apply {
             setColor(
                 when {
                     isCurrent -> if (isTvDevice) 0xFFBFE8D5.toInt() else 0xFFD9F5A9.toInt()
-                    watched -> if (isTvDevice) 0xFF28473B.toInt() else 0xFF1F2E24.toInt()
+                    state == TvEpisodeState.FINISHED -> 0xFF28473B.toInt()
+                    state == TvEpisodeState.PARTIAL -> 0xFF54472C.toInt()
+                    state == TvEpisodeState.UNWATCHED -> 0xFF2D3C52.toInt()
+                    watched && !isTvDevice -> 0xFF1F2E24.toInt()
                     else -> if (isTvDevice) 0xFF263D37.toInt() else 0xFF20212B.toInt()
                 },
             )
             cornerRadius = dp(8).toFloat()
             if (focused) setStroke(dp(if (isTvDevice) 3 else 4), 0xFFFFFFFF.toInt())
-            else if (watched) setStroke(dp(2), 0xFF2F6B45.toInt())
+            else if (state == TvEpisodeState.FINISHED || (watched && !isTvDevice)) setStroke(dp(2), 0xFF2F6B45.toInt())
         }
         cell.setTextColor(
             when {
                 isCurrent -> 0xFF17321B.toInt()
-                watched -> 0xFF8FD3A8.toInt()
+                state == TvEpisodeState.FINISHED -> 0xFF8FD3A8.toInt()
+                state == TvEpisodeState.PARTIAL -> 0xFFFFD68B.toInt()
+                state == TvEpisodeState.UNWATCHED -> 0xFFB7D6FF.toInt()
+                watched && !isTvDevice -> 0xFF8FD3A8.toInt()
                 else -> 0xFFE5E7EB.toInt()
             },
         )
@@ -4328,7 +4543,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         if (sourceSwitchJob != null || !p.isCurrentMediaItemSeekable || p.currentMediaItemIndex != currentIndex) return
         val now = SystemClock.uptimeMillis()
         val base = if (pendingSeek >= 0) pendingSeek else p.currentPosition
-        val delay = tvSeekBurst.queue(now, currentUrl(), base, deltaMs, p.duration)
+        val delay = tvSeekBurst.queue(now, currentUrl(), base, deltaMs, p.duration, currentIndex)
         pendingSeek = tvSeekBurst.targetMs
         handler.removeCallbacks(clearPendingSeek)
         handler.removeCallbacks(flushTvSeek)
@@ -4339,7 +4554,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private fun commitTvSeek() {
         handler.removeCallbacks(flushTvSeek)
         val p = player
-        val target = tvSeekBurst.take(currentUrl())
+        val target = tvSeekBurst.take(currentUrl(), currentIndex)
         if (target == null || p == null || sourceSwitchJob != null ||
             p.currentMediaItemIndex != currentIndex || !p.isCurrentMediaItemSeekable) {
             pendingSeek = -1L
@@ -4387,6 +4602,15 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         return "$seriesTitle · 第 ${index + 1}/${urls.size} 集"
     }
 
+    private fun markTvEpisodeFinished(index: Int) {
+        if (!isTvDevice) return
+        val url = urls.getOrNull(index) ?: return
+        prefs.recordTvEpisodeEvidence(url, workProgressSeries(skipKey(), workYear), sourceUrl, vodId, TvEpisodeState.FINISHED)
+    }
+
+    private fun tvPickerEpisodeStates(): List<TvEpisodeState> =
+        prefs.tvEpisodeStates(urls, workProgressSeries(skipKey(), workYear), sourceUrl, vodId)
+
     private fun persistProgress(force: Boolean = false) {
         if (sourceSwitchJob != null) return
         val p = player ?: return
@@ -4401,6 +4625,11 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 tvCompletedItem = null // a deliberate seek/replay before the end
             }
             val valid = p.playbackState == Player.STATE_READY && p.playerError == null
+            if (isTvDevice && valid && recoveryPoint == null) {
+                tvEpisodeSnapshot(p.currentPosition, p.duration)?.let { state ->
+                    prefs.recordTvEpisodeEvidence(url, workProgressSeries(skipKey(), workYear), sourceUrl, vodId, state)
+                }
+            }
             val recovering = recoveryPoint?.takeIf { it.matches(url, currentIndex) }
             val position = if (recovering != null && (!valid || p.currentPosition < recovering.positionMs - 1000L)) recovering.positionMs else recoveryPosition(
                 p.currentPosition, lastSafePosition.takeIf { lastSafeUrl == url } ?: 0L, prefs.progressOf(url), valid)
@@ -4683,6 +4912,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         type: String,
         episode: Int,
         playing: String,
+        evidence: TvSourceLookupEvidence? = null,
     ): PlaybackAlternative? {
         val titleKey = sourceTitleKey(title)
         val keyword = sourceSearchKeyword(title).ifEmpty { title }
@@ -4690,50 +4920,79 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         val directMatches = if (DirectCms.shouldTryDirect(source)) {
             matches(runCatching { DirectCms.search(source, keyword) }.getOrDefault(emptyList()))
         } else emptyList()
-        val hits = directMatches.ifEmpty { matches(api.search(keyword, listOf(source), 8_000).items) }
+        val hits = directMatches.ifEmpty {
+            val result = api.search(keyword, listOf(source), 8_000)
+            // The server may return failure records rather than throw.
+            if (result.failures > 0) evidence?.requestFailed()
+            matches(result.items)
+        }
+        if (hits.isEmpty()) evidence?.noMatch()
         var uncertain: PlaybackAlternative? = null
         for (hit in hits.distinctBy { it.vodId }) {
             if (SearchConnections.currentCancelled()) return null
-            val detail = runCatching { detailOf(hit.vodId, source, api) }.getOrNull() ?: continue
-            if (detail.info.title.isNotBlank() && sourceTitleKey(detail.info.title) != titleKey) continue
+            val detail = runCatching { detailOf(hit.vodId, source, api) }
+                .onFailure { evidence?.requestFailed(it) }.getOrNull() ?: continue
+            if (detail.info.title.isNotBlank() && sourceTitleKey(detail.info.title) != titleKey) {
+                evidence?.noMatch()
+                continue
+            }
             val item = hit.copy(year = detail.info.year.ifBlank { hit.year })
             val identityMatch = workMatch(title, year, type, item)
-            if (identityMatch == WorkMatch.DIFFERENT) continue
-            val index = matchingSourceEpisode(detail, episode) ?: continue
-            val url = detail.episodes.getOrNull(index) ?: continue
+            if (identityMatch == WorkMatch.DIFFERENT) { evidence?.noMatch(); continue }
+            val index = matchingSourceEpisode(detail, episode) ?: run { evidence?.noEpisode(); -1 }
+            if (index < 0) continue
+            val url = detail.episodes.getOrNull(index) ?: run { evidence?.noEpisode(); "" }
+            if (url.isEmpty()) continue
             if (url != playing && (url.startsWith("https://", true) || url.startsWith("http://", true))) {
                 val hasEpisodeLabel = detail.episodeLabels.getOrNull(index)?.let(::sourceEpisodeNumber) == episode
                 val match = if (hasEpisodeLabel || detail.episodes.size == 1) identityMatch else WorkMatch.UNCERTAIN
                 val alternative = PlaybackAlternative(source, hit.vodId, detail, index, item, match)
                 if (match == WorkMatch.VERIFIED) return alternative
                 if (uncertain == null) uncertain = alternative
-            }
+            } else evidence?.noAlternativeLink()
         }
         return uncertain
     }
 
     private var switchFirstFrameUrl: String? = null
 
-    private suspend fun awaitAlternativePlayback(p: ExoPlayer, url: String, position: Long): Boolean =
-        withTimeoutOrNull(7_000L) {
+    private suspend fun awaitAlternativePlayback(
+        p: ExoPlayer, url: String, position: Long,
+        onPhase: ((TvSourceTrialPhase) -> Unit)? = null,
+    ): TvSourceTrialResult {
+        var phase = TvSourceTrialPhase.WAIT_READY
+        fun updatePhase(next: TvSourceTrialPhase) {
+            phase = next
+            onPhase?.invoke(next)
+        }
+        updatePhase(phase)
+        fun playerFailure(): TvSourceTrialResult =
+            if (p.playerError?.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
+                TvSourceTrialResult.NETWORK_TIMEOUT else TvSourceTrialResult.PLAYBACK_ERROR
+        return withTimeoutOrNull(7_000L) {
             while (p.playerError == null && p.playbackState == Player.STATE_BUFFERING) delay(100L)
-            if (p.playbackState != Player.STATE_READY || p.isCurrentMediaItemLive) return@withTimeoutOrNull false
+            if (p.playerError != null) return@withTimeoutOrNull playerFailure()
+            if (p.playbackState != Player.STATE_READY) return@withTimeoutOrNull TvSourceTrialResult.NOT_READY
+            if (p.isCurrentMediaItemLive) return@withTimeoutOrNull TvSourceTrialResult.NOT_VOD
+            updatePhase(TvSourceTrialPhase.CHECK_POSITION)
             if (position > 0 && (!p.isCurrentMediaItemSeekable ||
-                    (p.duration != C.TIME_UNSET && p.duration <= position))) return@withTimeoutOrNull false
+                    (p.duration != C.TIME_UNSET && p.duration <= position))) return@withTimeoutOrNull TvSourceTrialResult.POSITION_UNSUPPORTED
             val start = p.currentPosition
-            if (kotlin.math.abs(start - position) > 250L) return@withTimeoutOrNull false
-            if (!ChildrenQuota.canPlay(this@PlayerActivity, p)) return@withTimeoutOrNull false
+            if (kotlin.math.abs(start - position) > 250L) return@withTimeoutOrNull TvSourceTrialResult.POSITION_MISMATCH
+            if (!ChildrenQuota.canPlay(this@PlayerActivity, p)) return@withTimeoutOrNull TvSourceTrialResult.QUOTA
             p.play()
+            updatePhase(TvSourceTrialPhase.WAIT_FIRST_FRAME)
             while (p.playerError == null && p.playWhenReady && p.playbackState != Player.STATE_ENDED) {
                 val audioOnly = !p.currentTracks.containsType(C.TRACK_TYPE_VIDEO) &&
                     p.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
                 if (p.isPlaying && p.currentPosition > start + 100L && (switchFirstFrameUrl == url || audioOnly)) {
-                    return@withTimeoutOrNull true
+                    return@withTimeoutOrNull TvSourceTrialResult.SUCCESS
                 }
                 delay(100L)
             }
-            false
-        } == true
+            if (p.playerError != null) playerFailure() else TvSourceTrialResult.STOPPED
+        } ?: if (phase == TvSourceTrialPhase.WAIT_FIRST_FRAME) TvSourceTrialResult.NO_FIRST_FRAME else TvSourceTrialResult.READY_TIMEOUT
+    }
 
     private fun switchPlaybackSource() {
         if (isTvDevice && tvSeekBurst.isPending) commitTvSeek()
@@ -4744,7 +5003,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         val index = currentIndex
         val originalUrls = urls
         val episode = savedEpisodeIndex(index) + 1
-        val sources = prefs.sources().filter { it.enabled && !it.isAdult && it.url != sourceUrl }.distinctBy { it.url }
+        val configuredSources = prefs.sources()
+        val sources = configuredSources.filter { it.enabled && !it.isAdult && it.url != sourceUrl }.distinctBy { it.url }
         if (title.isBlank() || playing.isBlank() || p.isCurrentMediaItemLive || sources.isEmpty()) {
             toast("没有可切换的其他播放源")
             return
@@ -4784,9 +5044,12 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         hideNextHint()
         p.pause()
 
+        val tvProgress = if (isTvDevice) TvSourceSwitchProgress(sources.size) else null
+        val sourceLabel = if (isTvDevice) vodDiagnosticSourceLabel(sourceName, sourceUrl, configuredSources) else ""
+        val positionLabel = formatTime(position)
         val dialog = playerDialogBuilder()
             .setTitle("正在换源")
-            .setMessage(if (isTvDevice) "当前：${sourceName.ifBlank { "未知来源" }}\n正在查找同一集的其他来源，将从 ${formatTime(position)} 继续播放。" else "正在查找同一集的其他来源，将从 ${formatTime(position)} 继续播放。")
+            .setMessage(if (tvProgress != null) tvProgress.message(positionLabel, sourceLabel) else "正在查找同一集的其他来源，将从 ${formatTime(position)} 继续播放。")
             .setNegativeButton("取消", null)
             .create()
         dialog.setOnDismissListener { sourceSwitchJob?.cancel() }
@@ -4799,16 +5062,25 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         val cooledCandidates = Channel<PlaybackAlternative>(sources.size)
         val preferredCandidate = CompletableDeferred<PlaybackAlternative?>()
         sourceSwitchJob = sourceSwitchScope.launch(start = CoroutineStart.LAZY) {
+            fun refreshTvProgress() {
+                if (tvProgress != null && dialog.isShowing && !isFinishing && !isDestroyed)
+                    dialog.setMessage(tvProgress.message(positionLabel, sourceLabel))
+            }
             fun discovery(sources: List<SourceConfig>, channel: Channel<PlaybackAlternative>, slots: Int): List<Job> {
                 val concurrency = Semaphore(slots)
                 val workers = sources.map { source -> launch {
                     concurrency.withPermit {
+                        val evidence = if (tvProgress != null) TvSourceLookupEvidence() else null
                         val alternative = withContext(Dispatchers.IO) { runCatching {
                             requestConnections.run {
                                 val api = Api(server).apply { restoreCookie(cookie) }
-                                findPlaybackAlternative(api, source, title, year, type, episode, playing)
+                                findPlaybackAlternative(api, source, title, year, type, episode, playing, evidence)
                             }
-                        }.getOrNull() }
+                        }.onFailure { evidence?.requestFailed(it) }.getOrNull() }
+                        if (tvProgress != null) {
+                            tvProgress.discoveryFinished(evidence?.result(alternative != null) ?: TvSourceLookupResult.INCONCLUSIVE)
+                            refreshTvProgress()
+                        }
                         if (source.url == preferred && channel === candidates) preferredCandidate.complete(alternative)
                         if (alternative != null) channel.send(alternative)
                     }
@@ -4829,6 +5101,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             val tested = mutableSetOf(playing)
             var attempted = false
             var switched = false
+            var tvFailureMessage: String? = null
             try {
                 val uncertain = mutableListOf<PlaybackAlternative>()
                 suspend fun tryAlternative(alternative: PlaybackAlternative, confirmed: Boolean = false): Boolean {
@@ -4838,13 +5111,22 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                         }
                         val url = alternative.detail.episodes[alternative.index]
                         if (quotaDialogShown || !ChildrenQuota.canPlay(this@PlayerActivity, p) || !tested.add(url)) return false
-                        dialog.setMessage("正在尝试「${alternative.source.name}」，续播位置 ${formatTime(position)}。")
+                        if (tvProgress != null) {
+                            tvProgress.beginTrial()
+                            refreshTvProgress()
+                        } else dialog.setMessage("正在尝试「${alternative.source.name}」，续播位置 ${formatTime(position)}。")
                         attempted = true
                         p.pauseAtEndOfMediaItems = true
                         switchFirstFrameUrl = null
                         p.setMediaItems(buildMediaItems(alternative.detail.episodes), alternative.index, position)
                         p.prepare()
-                        if (!awaitAlternativePlayback(p, url, position)) {
+                        val probe = awaitAlternativePlayback(p, url, position, if (tvProgress != null) { phase ->
+                            tvProgress.trialPhase(phase)
+                            refreshTvProgress()
+                        } else null)
+                        if (probe != TvSourceTrialResult.SUCCESS) {
+                            tvProgress?.trialFailed(probe)
+                            refreshTvProgress()
                             p.pause()
                             if (!quotaDialogShown && hasActiveNetwork(this@PlayerActivity)) {
                                 prefs.recordPlaybackSourceFailure(season, alternative.source.url)
@@ -4853,20 +5135,32 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                         }
                         return true
                 }
+                var roundCompleted = false
                 var replacement = withTimeoutOrNull(24_000L) {
                     val first = if (favorites.isEmpty()) null else withTimeoutOrNull(preferredWaitMs) { preferredCandidate.await() }
-                    if (first != null && tryAlternative(first)) return@withTimeoutOrNull first
+                    if (first != null && tryAlternative(first)) {
+                        roundCompleted = true
+                        return@withTimeoutOrNull first
+                    }
                     firstPlayableSource(candidates, cooledCandidates,
-                        (priorityUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0L)) { tryAlternative(it) }
+                        (priorityUntil - SystemClock.elapsedRealtime()).coerceAtLeast(0L)) { tryAlternative(it) }.also {
+                        roundCompleted = true
+                    }
                 }
+                if (!roundCompleted) tvProgress?.deadlineReached()
                 if (replacement == null && uncertain.isNotEmpty() && !quotaDialogShown) {
+                    tvProgress?.awaitConfirmation()
+                    refreshTvProgress()
                     requestConnections.cancel()
                     workers.forEach { it.cancel() }
                     val chosen = confirmUncertainSource(uncertain)
                     if (chosen != null && tryAlternative(chosen, confirmed = true)) replacement = chosen
+                    else if (chosen == null) tvProgress?.confirmationDeclined()
                 }
                 if (replacement == null) {
-                    toast("暂无能从 ${formatTime(position)} 续播的其他来源")
+                    if (tvProgress != null) {
+                        if (!quotaDialogShown) tvFailureMessage = tvProgress.failureMessage(hasActiveNetwork(this@PlayerActivity), positionLabel)
+                    } else toast("暂无能从 ${formatTime(position)} 续播的其他来源")
                 } else {
                     val marks = activeSkipMarks()
                     val dated = SkipMarks(
@@ -4905,7 +5199,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                         .putExtra(EXTRA_WORK_TYPE, workType)
                     loadSubtitleForCurrent()
                     switched = true
-                    val message = "已切换到「$sourceName」，从 ${formatTime(position)} 继续播放"
+                    val displayedSource = if (isTvDevice) vodDiagnosticSourceLabel(sourceName, sourceUrl, configuredSources) else sourceName
+                    val message = "已切换到「$displayedSource」，从 ${formatTime(position)} 继续播放"
                     toast(if (differentCut) "$message\n时长差异较大，已暂停套用不匹配的标记" else message)
                 }
             } finally {
@@ -4925,6 +5220,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                         awaitingNetwork = false
                         if (nextCancelledFor == index) nextCancelledFor = currentIndex
                         hasError = false
+                        if (isTvDevice && player === p) {
+                            rememberVerifiedTvWorkIdentity()
+                            applyTvSubtitleChoice(p, p.currentTracks)
+                        }
                         persistProgress()
                     } else {
                         if (attempted) {
@@ -4943,6 +5242,17 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                     titleText.setTextColor(0xFFCBD5E1.toInt())
                     updateChrome()
                     updateBackgroundSnapshot()
+                    tvFailureMessage?.let { reason ->
+                        if (!quotaDialogShown && !isFinishing && !isDestroyed) {
+                            val failure = playerDialogBuilder()
+                                .setTitle("未切换来源")
+                                .setMessage(reason)
+                                .setPositiveButton("关闭", null)
+                                .create()
+                            failure.show()
+                            styleTvPlayerDialog(failure)
+                        }
+                    }
                 }
             }
         }
@@ -4953,8 +5263,14 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
     private suspend fun confirmUncertainSource(candidates: List<PlaybackAlternative>): PlaybackAlternative? =
         kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
+            val configured = if (isTvDevice) prefs.sources() else emptyList()
             val labels = candidates.map {
-                listOf(it.source.name, it.item.year.ifBlank { "年份未知" }, it.item.typeName.ifBlank { "类型未知" })
+                if (isTvDevice) listOf(
+                    vodDiagnosticSourceLabel(it.source.name, it.source.url, configured),
+                    workYear(it.item.year).ifBlank { "年份未知" },
+                    workKind(it.item.typeName).ifBlank { "类型未知" },
+                ).joinToString(" · ")
+                else listOf(it.source.name, it.item.year.ifBlank { "年份未知" }, it.item.typeName.ifBlank { "类型未知" })
                     .joinToString(" · ")
             }
             val dialog = playerDialogBuilder().setTitle("请选择可确认的同一作品来源")
