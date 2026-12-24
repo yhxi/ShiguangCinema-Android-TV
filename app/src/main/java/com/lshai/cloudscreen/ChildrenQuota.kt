@@ -131,6 +131,10 @@ internal object ChildrenQuota {
         }
     }
     fun dailyMinutes(context: Context): Int { init(context); return store.getInt("limit", 15) }
+    fun totalMillis(context: Context): Long {
+        init(context); settle()
+        return (store.getInt("limit", 15).toLong() + store.getInt("bonus", 0)).coerceAtLeast(1L) * 60_000L
+    }
     fun remaining(): Long {
         settle()
         return ((store.getInt("limit", 15).toLong() + store.getInt("bonus", 0)) * 60_000L - used).coerceAtLeast(0L)

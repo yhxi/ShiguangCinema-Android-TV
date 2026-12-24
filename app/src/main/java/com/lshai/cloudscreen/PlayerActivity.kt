@@ -175,6 +175,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     /** 暂停时浮在画面正中的播放按钮：点中间暂停之后，继续播就在原地 */
     private var centerPlay: ImageView? = null
     private lateinit var actionScroll: HorizontalScrollView
+    private var tvMenuInfo: TextView? = null
     private lateinit var prefs: Prefs
 
     private var urls: List<String> = emptyList()
@@ -675,9 +676,16 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             baseText = labelFor(currentIndex)
             setText(baseText)
             setTextColor(android.graphics.Color.WHITE)
-            setTextSize(15f)
+            setTextSize(if (isTvDevice) 22f else 15f)
             setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(dp(65), dp(20), dp(20), 0)
+            if (isTvDevice) {
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(48), dp(20), dp(48), dp(22))
+                background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0xD6121918.toInt(), 0x78121918, 0x00121918))
+            }
             visibility = View.GONE
         }
         root.addView(
@@ -725,7 +733,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         progressRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(3))
+            if (isTvDevice) setPadding(dp(48), dp(9), dp(48), dp(14))
+            else setPadding(dp(20), dp(8), dp(20), dp(3))
             visibility = View.GONE
         }
         playPauseIcon = ImageView(this).apply {
@@ -739,7 +748,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             max = 1000
             // 自绘：轨道、已播段、白色拖动点都在 onDraw 里画，不再用 progressDrawable
             // 高度给 16dp：进度条本身 3dp 居中，剩下的空间留给片头/片尾刻度线和手指落点
-            layoutParams = LinearLayout.LayoutParams(0, dp(16), 1f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(if (isTvDevice) 26 else 16), 1f)
             isClickable = true
             // 手指拖动定位：关掉 media3 控制层之后，这条就是手机上唯一的拖动入口
             setOnTouchListener { v, e ->
@@ -791,14 +800,15 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         }
         elapsedText = TextView(this).apply {
             setTextColor(android.graphics.Color.WHITE)
-            setTextSize(13f)
+            setTextSize(if (isTvDevice) 16f else 13f)
+            if (isTvDevice) setTypeface(null, android.graphics.Typeface.BOLD)
             // 压在亮画面上也要看得清
             setShadowLayer(3f, 0f, 1f, 0x99000000.toInt())
             setPadding(0, 0, dp(10), 0)
         }
         timeText = TextView(this).apply {
             setTextColor(android.graphics.Color.WHITE)
-            setTextSize(13f)
+            setTextSize(if (isTvDevice) 16f else 13f)
             setShadowLayer(3f, 0f, 1f, 0x99000000.toInt())
             setPadding(dp(10), 0, 0, 0)
         }
@@ -807,7 +817,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         progressRow.addView(elapsedText)
         progressRow.addView(seekBar)
         progressRow.addView(timeText)
-        if (isTvDevice) progressRow.addView(playPauseIcon)
+        if (isTvDevice) progressRow.addView(playPauseIcon, LinearLayout.LayoutParams(dp(40), dp(34)).apply { leftMargin = dp(8) })
 
         // 底部控制条：按钮行 + 进度行合成**一整条**，共用一层从下往上的黑色渐变。
         // 以前是 6 个实心圆角块直接飘在画面上：既挡内容，又和全站「细描边 + 深色底」的语言不一致。
@@ -817,7 +827,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable(
                 GradientDrawable.Orientation.BOTTOM_TOP,
-                intArrayOf(0xF0000000.toInt(), 0xA9000000.toInt(), 0x00000000),
+                if (isTvDevice) intArrayOf(0xF2101716.toInt(), 0xCF101716.toInt(), 0x00101716)
+                else intArrayOf(0xF0000000.toInt(), 0xA9000000.toInt(), 0x00000000),
             )
         }
         bottomChrome.addView(progressRow, LinearLayout.LayoutParams(-1, -2))
@@ -899,9 +910,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         actionBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             if (isTvDevice) {
-                setPadding(dp(10), dp(5), dp(10), dp(5))
+                setPadding(dp(5), dp(5), dp(5), dp(5))
+                gravity = Gravity.CENTER_VERTICAL
                 background = GradientDrawable().apply {
-                    setColor(0xE4182523.toInt())
+                    setColor(0xA4233530.toInt())
                     cornerRadius = dp(14).toFloat()
                     setStroke(dp(1), 0x447AB4A4)
                 }
@@ -977,10 +989,31 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             isFocusable = false
             descendantFocusability = android.view.ViewGroup.FOCUS_AFTER_DESCENDANTS
             setPadding(dp(48), 0, dp(48), 0)
+            if (isTvDevice) {
+                isFillViewport = true
+                isHorizontalScrollBarEnabled = false
+                clipToPadding = false
+            }
             addView(actionBar)
             visibility = View.GONE
         }
-        root.addView(
+        if (isTvDevice) {
+            // A single dim scrim contains the status, actions and progress bar. The
+            // existing actionScroll visibility/focus and hide timers remain authoritative.
+            tvMenuInfo = TextView(this).apply {
+                text = ""
+                gravity = Gravity.CENTER_VERTICAL
+                setTextColor(0xFFE3F5EC.toInt())
+                setShadowLayer(dp(3).toFloat(), 0f, 1f, 0xCC000000.toInt())
+                setTextSize(15f)
+                setPadding(dp(50), dp(20), dp(50), dp(8))
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                visibility = View.GONE
+                isFocusable = false
+            }.also { bottomChrome.addView(it, 0, LinearLayout.LayoutParams(-1, -2)) }
+            bottomChrome.addView(actionScroll, 1, LinearLayout.LayoutParams(-1, -2))
+        } else root.addView(
             actionScroll,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1306,7 +1339,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             val right = cut?.safeInsetRight ?: 0
             val bottom = cut?.safeInsetBottom ?: 0
             if (::bottomChrome.isInitialized) bottomChrome.setPadding(left, 0, right, bottom)
-            if (::titleText.isInitialized) titleText.setPadding(48 + left, 28, 48 + right, 0)
+            if (::titleText.isInitialized) {
+                if (isTvDevice) titleText.setPadding(dp(48) + left, dp(20), dp(48) + right, dp(22))
+                else titleText.setPadding(48 + left, 28, 48 + right, 0)
+            }
             insets
         }
         root.requestApplyInsets()
@@ -1780,6 +1816,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             isActionBarVisible()
         val visible = if (hasError || paused || chromeVisible) View.VISIBLE else View.GONE
         titleText.visibility = visible
+        if (isTvDevice && isActionBarVisible()) refreshTvMenuInfo()
         backButton?.visibility = visible
         topCastButton?.visibility = visible
     }
@@ -2075,9 +2112,34 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         if (!::actionScroll.isInitialized) return
         val focusWasInMenu = actionBar.hasFocus()
         actionScroll.visibility = if (visible) View.VISIBLE else View.GONE
+        tvMenuInfo?.visibility = actionScroll.visibility
+        if (visible && isTvDevice) refreshTvMenuInfo()
         if (!visible) {
             actionBar.clearFocus()
             if (isTvDevice && focusWasInMenu && !locked && errorActions == null) playerView.requestFocus()
+        }
+    }
+
+    private fun refreshTvMenuInfo() {
+        val label = tvMenuInfo ?: return
+        val source = sourceName.ifBlank { "未知来源" }
+        val episode = if (urls.size > 1) "第 ${savedEpisodeIndex(currentIndex) + 1} 集" else "当前影片"
+        val text = "$episode   ·   来源：$source   ·   ← / → 选择   OK 确认   ↓ 收起"
+        if (label.text.toString() != text) label.text = text
+    }
+
+    /** TV uses the platform dark dialog theme for legible title/buttons as well as content. */
+    private fun playerDialogBuilder(): AlertDialog.Builder = if (isTvDevice)
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert) else AlertDialog.Builder(this)
+
+    private fun styleTvPlayerDialog(dialog: AlertDialog) {
+        if (!isTvDevice) return
+        dialog.window?.setBackgroundDrawable(GradientDrawable().apply {
+            setColor(0xF1172824.toInt()); cornerRadius = dp(16).toFloat()
+            setStroke(dp(1), 0x667AB4A4)
+        })
+        for (button in listOf(android.content.DialogInterface.BUTTON_POSITIVE, android.content.DialogInterface.BUTTON_NEGATIVE, android.content.DialogInterface.BUTTON_NEUTRAL)) {
+            dialog.getButton(button)?.setTextColor(0xFFBFE8D5.toInt())
         }
     }
 
@@ -2126,7 +2188,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 return row
             }
         }
-        val menu = android.app.AlertDialog.Builder(this)
+        val menu = playerDialogBuilder()
             .setTitle("更多操作")
             .setAdapter(adapter) { _, selected ->
                 when (positions[selected]) {
@@ -2174,9 +2236,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             .create()
         menu.show()
         if (isTvDevice) {
-            menu.window?.setBackgroundDrawable(GradientDrawable().apply {
-                setColor(0xEE182523.toInt()); cornerRadius = dp(14).toFloat()
-            })
+            styleTvPlayerDialog(menu)
             menu.listView?.setSelection(1)
         }
     }
@@ -2397,16 +2457,23 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private fun actionButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         text = label
         setTextColor(0xFFE5E7EB.toInt())
-        setTextSize(15f)
-        setPadding(dp(16), dp(10), dp(16), dp(10))
+        setTextSize(if (isTvDevice) 16f else 15f)
+        if (isTvDevice) {
+            gravity = Gravity.CENTER
+            maxLines = 1
+            minHeight = dp(44)
+            val wide = resources.configuration.screenWidthDp >= 900
+            setPadding(dp(if (wide) 15 else 10), dp(8), dp(if (wide) 15 else 10), dp(8))
+        } else setPadding(dp(16), dp(10), dp(16), dp(10))
         val normal = GradientDrawable().apply {
-            setColor(if (isTvDevice) 0x281CB09A else android.graphics.Color.TRANSPARENT)
-            cornerRadius = dp(8).toFloat()
+            setColor(if (isTvDevice && label in setOf("选集", "换源")) 0x50417F70 else android.graphics.Color.TRANSPARENT)
+            if (isTvDevice && label in setOf("选集", "换源")) setStroke(dp(1), 0x557AB4A4)
+            cornerRadius = dp(if (isTvDevice) 10 else 8).toFloat()
         }
         val active = GradientDrawable().apply {
-            setColor(if (isTvDevice) 0xCC275E57.toInt() else 0x40FFFFFF)
-            if (isTvDevice) setStroke(dp(2), 0xFFC4F3CD.toInt())
-            cornerRadius = dp(8).toFloat()
+            setColor(if (isTvDevice) 0xFF416D60.toInt() else 0x40FFFFFF)
+            if (isTvDevice) setStroke(dp(3), 0xFFC4F3CD.toInt())
+            cornerRadius = dp(if (isTvDevice) 10 else 8).toFloat()
         }
         background = android.graphics.drawable.StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed), active)
@@ -2417,7 +2484,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         isFocusableInTouchMode = true
         setOnFocusChangeListener { v, has ->
             (v as TextView).setTextColor(
-                if (has) android.graphics.Color.WHITE else 0xFFE5E7EB.toInt(),
+                if (has) android.graphics.Color.WHITE
+                else if (isTvDevice && ((label == "片头" && activeSkipMarks().intro != null) ||
+                        (label == "片尾" && activeSkipMarks().outro != null))) 0xFFB7E981.toInt()
+                else 0xFFE5E7EB.toInt(),
             )
             if (has && isTvDevice && ::actionBar.isInitialized && v.parent === actionBar) {
                 // Do not reopen on destructive or exit actions.
@@ -2431,7 +2501,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT,
         )
-        lp.rightMargin = dp(6)
+        lp.rightMargin = dp(if (isTvDevice) 4 else 6)
         layoutParams = lp
     }
 
@@ -2467,7 +2537,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         val cur = speeds.indexOfFirst {
             kotlin.math.abs(it - (player?.playbackParameters?.speed ?: 1f)) < 0.01f
         }
-        android.app.AlertDialog.Builder(this)
+        playerDialogBuilder()
             .setTitle("播放倍速")
             .setSingleChoiceItems(labels.toTypedArray(), cur.coerceAtLeast(-1)) { d, which ->
                 player?.setPlaybackSpeed(speeds[which])
@@ -2485,7 +2555,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         val names = arrayOf("硬解优先（推荐）", "自动", "强制软解", "强制硬解")
         val values = intArrayOf(3, 0, 1, 2)
         val checked = values.indexOf(prefs.decodeMode.coerceIn(0, 3)).coerceAtLeast(0)
-        android.app.AlertDialog.Builder(this)
+        playerDialogBuilder()
             .setTitle("解码方式（下次打开视频生效）")
             .setSingleChoiceItems(names, checked) { d, which ->
                 prefs.decodeMode = values[which]
@@ -2498,7 +2568,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
     private fun showAspectMenu() {
         val names = arrayOf("适应屏幕", "裁切铺满", "拉伸铺满")
-        android.app.AlertDialog.Builder(this)
+        playerDialogBuilder()
             .setTitle("显示比例")
             .setSingleChoiceItems(names, aspectMode) { d, which ->
                 applyAspect(which)
@@ -2557,6 +2627,11 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         titleText.visibility = View.GONE
         backButton?.visibility = View.GONE
         hideNextHint()
+        if (isTvDevice) {
+            handler.removeCallbacks(hideActions)
+            setActionBarVisible(false)
+            progressRow.visibility = View.GONE
+        }
         if (::bottomChrome.isInitialized) bottomChrome.visibility = View.GONE
         toast("全屏：点一下画面可唤出按钮")
     }
@@ -3560,8 +3635,15 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         content.addView(TextView(this).apply {
             text = "选集 · 共 ${urls.size} 集（当前第 ${currentIndex + 1} 集）"
             setTextColor(0xFFE5E7EB.toInt())
-            setTextSize(17f)
+            setTextSize(if (isTvDevice) 22f else 17f)
+            if (isTvDevice) setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(0, 0, 0, dp(10))
+        })
+        if (isTvDevice) content.addView(TextView(this).apply {
+            text = "浅绿底：当前播放   ·   深绿底：有观看记录   ·   亮色描边：遥控器选中"
+            setTextColor(0xFFB4D9CC.toInt())
+            setTextSize(14f)
+            setPadding(0, 0, 0, dp(12))
         })
 
         epColumns = columns
@@ -3681,21 +3763,22 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         TextView(this).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextSize(14f)
+            setTextSize(if (isTvDevice) 16f else 14f)
             setTextColor(0xFFE5E7EB.toInt())
             isFocusable = true
             isFocusableInTouchMode = true
             setPadding(dp(14), dp(8), dp(14), dp(8))
+            if (isTvDevice) minHeight = dp(40)
             background = GradientDrawable().apply {
-                setColor(0xFF20212B.toInt())
+                setColor(if (isTvDevice) 0xFF263D37.toInt() else 0xFF20212B.toInt())
                 cornerRadius = dp(8).toFloat()
             }
             setOnClickListener { onClick() }
             setOnFocusChangeListener { v, hasFocus ->
                 (v as TextView).background = GradientDrawable().apply {
-                    setColor(0xFF20212B.toInt())
+                    setColor(if (isTvDevice) (if (hasFocus) 0xFF416D60.toInt() else 0xFF263D37.toInt()) else 0xFF20212B.toInt())
                     cornerRadius = dp(8).toFloat()
-                    if (hasFocus) setStroke(dp(3), 0xFFFFFFFF.toInt())
+                    if (hasFocus) setStroke(dp(3), if (isTvDevice) 0xFFC4F3CD.toInt() else 0xFFFFFFFF.toInt())
                 }
             }
         }
@@ -3719,7 +3802,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                     text = if (watched) "${idx + 1}·" else "${idx + 1}"
                     tag = idx
                     gravity = Gravity.CENTER
-                    setTextSize(15f)
+                    setTextSize(if (isTvDevice) 18f else 15f)
                     isFocusable = true
                     isFocusableInTouchMode = true
                     layoutParams = LinearLayout.LayoutParams(0, dp(if (isTvDevice) 58 else 46), 1f).apply {
@@ -3819,9 +3902,9 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         cell.background = GradientDrawable().apply {
             setColor(
                 when {
-                    isCurrent -> 0xFFD9F5A9.toInt()
-                    watched -> 0xFF1F2E24.toInt()
-                    else -> 0xFF20212B.toInt()
+                    isCurrent -> if (isTvDevice) 0xFFBFE8D5.toInt() else 0xFFD9F5A9.toInt()
+                    watched -> if (isTvDevice) 0xFF28473B.toInt() else 0xFF1F2E24.toInt()
+                    else -> if (isTvDevice) 0xFF263D37.toInt() else 0xFF20212B.toInt()
                 },
             )
             cornerRadius = dp(8).toFloat()
@@ -3835,7 +3918,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 else -> 0xFFE5E7EB.toInt()
             },
         )
-        val s = if (focused) 1.06f else 1f
+        val s = if (focused && !isTvDevice) 1.06f else 1f
         cell.scaleX = s
         cell.scaleY = s
     }
@@ -4349,9 +4432,9 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         hideNextHint()
         p.pause()
 
-        val dialog = AlertDialog.Builder(this)
+        val dialog = playerDialogBuilder()
             .setTitle("正在换源")
-            .setMessage("正在查找同一集的其他来源，将从 ${formatTime(position)} 继续播放。")
+            .setMessage(if (isTvDevice) "当前：${sourceName.ifBlank { "未知来源" }}\n正在查找同一集的其他来源，将从 ${formatTime(position)} 继续播放。" else "正在查找同一集的其他来源，将从 ${formatTime(position)} 继续播放。")
             .setNegativeButton("取消", null)
             .create()
         dialog.setOnDismissListener { sourceSwitchJob?.cancel() }
@@ -4511,6 +4594,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             }
         }
         dialog.show()
+        styleTvPlayerDialog(dialog)
         sourceSwitchJob?.start()
     }
 
@@ -4520,7 +4604,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 listOf(it.source.name, it.item.year.ifBlank { "年份未知" }, it.item.typeName.ifBlank { "类型未知" })
                     .joinToString(" · ")
             }
-            val dialog = AlertDialog.Builder(this).setTitle("请选择可确认的同一作品来源")
+            val dialog = playerDialogBuilder().setTitle("请选择可确认的同一作品来源")
                 .setItems(labels.toTypedArray()) { _, index ->
                     if (continuation.isActive) continuation.resumeWith(Result.success(candidates[index]))
                 }
@@ -4530,6 +4614,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             }
             continuation.invokeOnCancellation { dialog.dismiss() }
             dialog.show()
+            styleTvPlayerDialog(dialog)
         }
 
     private fun isChildPlayback(): Boolean =

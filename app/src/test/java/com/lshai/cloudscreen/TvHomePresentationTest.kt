@@ -41,6 +41,23 @@ class TvHomePresentationTest {
         }
     }
 
+    @Test fun fourChildrenRecentCardsFitTvWidths() {
+        assertEquals(4, TV_CHILDREN_RECENT_LIMIT)
+        for (width in listOf(640, 960, 1280, 1920)) {
+            val card = tvChildrenRecentCardWidthPx(width, 40, 8, 240)
+            assertTrue(card > 0 && card <= 240)
+            assertTrue(TV_CHILDREN_RECENT_LIMIT * (card + 8) + 80 <= width)
+        }
+        assertEquals(212, tvChildrenRecentCardWidthPx(960, 40, 8, 240))
+    }
+
+    @Test fun tvGuttersAdaptToCompactDisplays() {
+        assertEquals(32, tvSafePagePaddingDp(640, 56))
+        assertEquals(24, tvSafePagePaddingDp(640, 24))
+        assertEquals(56, tvSafePagePaddingDp(960, 56))
+        assertEquals(56, tvSafePagePaddingDp(1920, 56))
+    }
+
     @Test fun prefetchStartsAfterVisibleLastAndIsBounded() {
         assertEquals(listOf(6, 7, 8, 9, 10), tvHomePrefetchIndices(6, 11, 5, 2).toList())
         assertEquals((10..19).toList(), tvHomePrefetchIndices(10, 100, 5, 2).toList())

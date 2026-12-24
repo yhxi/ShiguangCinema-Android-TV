@@ -368,9 +368,8 @@ class LivePlayerActivity : EdgeSwipeBackActivity() {
         val quality = if (firstFrameGeneration == tuneGeneration && videoSize != null && videoSize.height > 0)
             " · ${videoSize.height}p" else ""
         val meta = "${channels[index].group.ifBlank { "其他" }} · 线路 ${lineIndex + 1}/${channelLines[index].size}$quality"
-        val previous = if (previousChannelIndex() != null) " · 上次频道见列表" else ""
-        val guide = "↑↓ 换台  ·  OK/菜单 频道列表$previous"
-        val text = android.text.SpannableString("$heading\n$meta\n$guide")
+        val guide = "↑↓ 换台 · OK 频道列表"
+        val text = android.text.SpannableString("$heading\n$meta · $guide")
         text.setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, heading.length, 0)
         text.setSpan(android.text.style.ForegroundColorSpan(0xFFB5DACE.toInt()), heading.length + 1, heading.length + 1 + meta.length, 0)
         text.setSpan(android.text.style.RelativeSizeSpan(0.74f), heading.length + 1, text.length, 0)
@@ -387,8 +386,278 @@ class LivePlayerActivity : EdgeSwipeBackActivity() {
         handler.postDelayed(hideBanner, if (isTvDevice) 5_000L else 4_000L)
     }
 
+    /** TV only: group navigation on the left, searchable channel list on the right. */
+    private fun showTvChannels() {
+        handler.removeCallbacks(commitDigits)
+        handler.removeCallbacks(hideBanner)
+        digits = ""
+        banner.visibility = View.GONE
+        controls.visibility = View.GONE
+
+        val favoriteStore = getSharedPreferences("live_channel_favorites", MODE_PRIVATE)
+        val favorites = favoriteStore.getStringSet("channels", emptySet()).orEmpty().toMutableSet()
+        val keys = channels.map { liveChannelKey(it.name).ifBlank { it.url } }
+        fun channelKey(i: Int) = keys[i]
+        fun groupName(i: Int) = channels[i].group.ifBlank { "其他" }
+        val byGroup = channels.indices.groupBy { groupName(it) }
+        val sections = listOf("全部频道", "最近频道", "我的收藏") + byGroup.keys.sorted()
+        val recentIndices = recentLiveChannelIndices(recentChannelIds, channelIds)
+        var favoriteIndices = channels.indices.filter { channelKey(it) in favorites }
+        var group = 0
+        var visible = emptyList<Int>()
+        var selected = index
+        val panel = 0xFF172B2D.toInt()
+        val active = 0xFF284B46.toInt()
+        val accent = 0xFF9DE5D0.toInt()
+        val secondary = 0xFFB5D0CB.toInt()
+        fun surface(fill: Int, radius: Int = 10, stroke: Int? = null) = GradientDrawable().apply {
+            setColor(fill); cornerRadius = dp(radius).toFloat()
+            stroke?.let { setStroke(dp(1), it) }
+        }
+        fun focusRing() = GradientDrawable().apply {
+            setColor(0x247DD8BD); cornerRadius = dp(9).toFloat(); setStroke(dp(3), accent)
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(12))
+            background = surface(0xF21A292B.toInt(), 18, 0xFF41625E.toInt())
+        }
+        content.addView(TextView(this).apply {
+            text = "电视直播 · 选择频道"
+            textSize = 23f; setTextColor(Color.WHITE); setTypeface(null, Typeface.BOLD)
+            setPadding(dp(4), 0, dp(4), dp(10))
+        })
+        val body = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setBaselineAligned(false) }
+        val height = minOf(dp(390), (resources.displayMetrics.heightPixels * .55f).toInt()).coerceAtLeast(dp(160))
+        content.addView(body, LinearLayout.LayoutParams(-1, height))
+        fun pane() = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(7), dp(7), dp(7), dp(7))
+            background = surface(panel)
+        }
+        val left = pane()
+        val right = pane()
+        body.addView(left, LinearLayout.LayoutParams(0, -1, .30f).apply { rightMargin = dp(10) })
+        body.addView(right, LinearLayout.LayoutParams(0, -1, .70f))
+        left.addView(TextView(this).apply {
+            text = "频道分组"; textSize = 14f; setTextColor(secondary)
+            setPadding(dp(9), dp(3), dp(9), dp(5))
+        })
+        fun channelList() = android.widget.ListView(this).apply {
+            id = View.generateViewId(); divider = null; isVerticalScrollBarEnabled = false
+            setSelector(focusRing()); setDrawSelectorOnTop(true)
+        }
+        val groups = channelList()
+        left.addView(groups, LinearLayout.LayoutParams(-1, 0, 1f))
+        val search = android.widget.EditText(this).apply {
+            id = View.generateViewId(); hint = "搜索频道"; isSingleLine = true
+            textSize = 15f; setTextColor(Color.WHITE); setHintTextColor(secondary)
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            background = surface(0xFF21393A.toInt(), 9, 0xFF41625E.toInt())
+            setOnFocusChangeListener { _, focused ->
+                background = surface(0xFF21393A.toInt(), 9, if (focused) accent else 0xFF41625E.toInt())
+            }
+        }
+        right.addView(search, LinearLayout.LayoutParams(-1, dp(43)))
+        val count = TextView(this).apply {
+            textSize = 14f; setTextColor(secondary); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(7), dp(6), dp(7), dp(3))
+        }
+        right.addView(count)
+        val list = channelList()
+        val empty = TextView(this).apply {
+            text = "没有匹配的频道"; setTextColor(secondary); textSize = 16f; gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        val listBox = FrameLayout(this).apply {
+            addView(list, FrameLayout.LayoutParams(-1, -1))
+            addView(empty, FrameLayout.LayoutParams(-1, -1))
+        }
+        right.addView(listBox, LinearLayout.LayoutParams(-1, 0, 1f))
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(8), 0, 0)
+        }
+        content.addView(actions)
+        fun action(label: String, callback: () -> Unit) = TextView(this).apply {
+            id = View.generateViewId(); text = label; textSize = 15f; setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER; isFocusable = true; isClickable = true
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(5), dp(10), dp(5), dp(10))
+            background = surface(0xFF284442.toInt())
+            setOnFocusChangeListener { _, focused ->
+                background = surface(if (focused) active else 0xFF284442.toInt(), 10, if (focused) accent else null)
+            }
+            setOnClickListener { callback() }
+            actions.addView(this, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
+        }
+        fun enableAction(view: TextView, enabled: Boolean) {
+            view.isEnabled = enabled; view.isFocusable = enabled; view.alpha = if (enabled) 1f else .40f
+        }
+        val retry = action("重试当前台") { picker?.dismiss(); tune(index) }
+        val previous = action("上次频道") { picker?.dismiss(); switchToPreviousChannel() }
+        var toggleFavorite: (Int) -> Unit = {}
+        val favorite = action("收藏选中台") { if (selected in visible) toggleFavorite(selected) }
+        val close = action("关闭") { picker?.dismiss() }
+        enableAction(previous, previousChannelIndex() != null)
+
+        fun groupCount(pos: Int): Int = when (pos) {
+            0 -> channels.size
+            1 -> recentIndices.size
+            2 -> favoriteIndices.size
+            else -> byGroup[sections[pos]].orEmpty().size
+        }
+        fun rowView(recycled: View?, size: Float): TextView =
+            (recycled as? TextView) ?: TextView(this).apply {
+                textSize = size; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(9), dp(9), dp(9))
+                minHeight = dp(43); maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            }
+        fun styleRow(row: TextView, marked: Boolean) {
+            row.background = surface(if (marked) active else panel, 8)
+            row.setTextColor(if (marked) accent else Color.WHITE)
+            row.setTypeface(null, if (marked) Typeface.BOLD else Typeface.NORMAL)
+        }
+        val groupAdapter = object : android.widget.BaseAdapter() {
+            override fun getCount() = sections.size
+            override fun getItem(position: Int) = sections[position]
+            override fun getItemId(position: Int) = position.toLong()
+            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup?): View =
+                rowView(convertView, 16f).apply {
+                    text = "${sections[position]}  ${groupCount(position)}"
+                    styleRow(this, position == group)
+                }
+        }
+        groups.adapter = groupAdapter
+        val channelAdapter = object : android.widget.BaseAdapter() {
+            override fun getCount() = visible.size
+            override fun getItem(position: Int) = visible[position]
+            override fun getItemId(position: Int) = visible[position].toLong()
+            override fun hasStableIds() = true
+            override fun getView(position: Int, convertView: View?, parent: android.view.ViewGroup?): View =
+                rowView(convertView, 17f).apply {
+                    val target = visible[position]
+                    val star = if (channelKey(target) in favorites) " ★" else ""
+                    val prefix = if (target == index) "▶ " else "   "
+                    val name = channels[target].name.ifBlank { "频道 ${target + 1}" }
+                    text = "$prefix${target + 1}   $name$star"
+                    styleRow(this, target == index)
+                }
+        }
+        list.adapter = channelAdapter
+        fun updateFavoriteAction() {
+            favorite.text = if (selected in visible && channelKey(selected) in favorites) "取消收藏" else "收藏选中台"
+            enableAction(favorite, selected in visible)
+        }
+        fun refresh() {
+            val query = search.text.toString().trim()
+            val candidates = when (group) {
+                0 -> channels.indices.toList()
+                1 -> recentIndices
+                2 -> favoriteIndices
+                else -> byGroup[sections[group]].orEmpty()
+            }
+            val matches = candidates.filter { query.isEmpty() || channels[it].name.contains(query, ignoreCase = true) }
+            visible = if (group == 1 || group == 2) matches else matches.sortedBy { if (channelKey(it) in favorites) 0 else 1 }
+            if (selected !in visible) selected = visible.firstOrNull() ?: index
+            channelAdapter.notifyDataSetChanged()
+            groupAdapter.notifyDataSetChanged()
+            count.text = "${sections[group]} · ${visible.size} 台"
+            if (visible.isEmpty() && list.hasFocus()) groups.requestFocus()
+            list.visibility = if (visible.isEmpty()) View.INVISIBLE else View.VISIBLE
+            empty.visibility = if (visible.isEmpty()) View.VISIBLE else View.GONE
+            list.isFocusable = visible.isNotEmpty()
+            updateFavoriteAction()
+            visible.indexOf(selected).takeIf { it >= 0 }?.let { list.setSelection(it) }
+        }
+        toggleFavorite = { target ->
+            val key = channelKey(target)
+            if (!favorites.add(key)) favorites.remove(key)
+            favoriteStore.edit().putStringSet("channels", favorites.toSet()).apply()
+            favoriteIndices = channels.indices.filter { channelKey(it) in favorites }
+            refresh()
+        }
+        fun focusChannels(): Boolean {
+            if (visible.isEmpty()) return false
+            list.requestFocus()
+            list.setSelection(visible.indexOf(selected).coerceAtLeast(0))
+            return true
+        }
+        groups.setOnItemClickListener { _, _, position, _ -> group = position; refresh(); focusChannels() }
+        groups.setOnKeyListener { _, key, event ->
+            if (key == KeyEvent.KEYCODE_DPAD_RIGHT && event.action == KeyEvent.ACTION_DOWN) {
+                groups.selectedItemPosition.takeIf { it in sections.indices && it != group }?.let { group = it; refresh() }
+                if (!focusChannels()) search.requestFocus()
+                true
+            } else false
+        }
+        list.setOnKeyListener { _, key, event ->
+            if (key == KeyEvent.KEYCODE_DPAD_LEFT && event.action == KeyEvent.ACTION_DOWN) {
+                groups.requestFocus(); groups.setSelection(group); true
+            } else false
+        }
+        list.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                selected = visible.getOrNull(position) ?: return
+                updateFavoriteAction()
+            }
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+        }
+        list.setOnItemClickListener { _, _, position, _ ->
+            val target = visible.getOrNull(position) ?: return@setOnItemClickListener
+            picker?.dismiss(); tune(target)
+        }
+        list.setOnItemLongClickListener { _, _, position, _ ->
+            visible.getOrNull(position)?.let { toggleFavorite(it) }; true
+        }
+        search.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = refresh()
+            override fun afterTextChanged(s: android.text.Editable?) = Unit
+        })
+        search.setOnEditorActionListener { v, actionId, _ ->
+            if (actionId != android.view.inputmethod.EditorInfo.IME_ACTION_DONE) false
+            else {
+                (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                    .hideSoftInputFromWindow(v.windowToken, 0)
+                if (!focusChannels()) groups.requestFocus()
+                true
+            }
+        }
+        groups.nextFocusRightId = list.id
+        list.nextFocusLeftId = groups.id
+        list.nextFocusUpId = search.id
+        list.nextFocusDownId = close.id
+        search.nextFocusLeftId = groups.id
+        search.nextFocusDownId = list.id
+        retry.nextFocusUpId = groups.id
+        previous.nextFocusUpId = list.id
+        favorite.nextFocusUpId = list.id
+        close.nextFocusUpId = list.id
+        refresh()
+        picker = AlertDialog.Builder(this).setView(content).create().also { dialog ->
+            dialog.setOnKeyListener { _, key, event ->
+                if (key == KeyEvent.KEYCODE_MENU && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 &&
+                    list.hasFocus() && selected in visible) {
+                    toggleFavorite(selected); true
+                } else false
+            }
+            dialog.setOnShowListener {
+                dialog.window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+                dialog.window?.setLayout(
+                    minOf(dp(900), (resources.displayMetrics.widthPixels * .92f).toInt()),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                )
+                if (!focusChannels()) groups.requestFocus()
+            }
+            dialog.setOnDismissListener { if (!isFinishing && !isDestroyed) showBanner() }
+            dialog.show()
+        }
+    }
+
     private fun showChannels() {
         if (picker?.isShowing == true) return
+        if (isTvDevice) { showTvChannels(); return }
         handler.removeCallbacks(commitDigits)
         digits = ""
         showBanner()

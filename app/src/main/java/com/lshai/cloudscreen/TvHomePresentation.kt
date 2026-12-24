@@ -56,3 +56,15 @@ internal fun mergeTvHomePartial(type: String, fresh: List<DoubanItem>, cached: L
     }
     return (fresh + remaining).distinctBy { tvHomeWorkKey(type, it) }
 }
+
+/** Four continuing-watching cards fit the TV child overview including each trailing gap. */
+internal const val TV_CHILDREN_RECENT_LIMIT = 4
+
+internal fun tvChildrenRecentCardWidthPx(widthPx: Int, sidePx: Int, gapPx: Int, maxWidthPx: Int): Int =
+    ((widthPx - 2 * sidePx - TV_CHILDREN_RECENT_LIMIT * gapPx) / TV_CHILDREN_RECENT_LIMIT)
+        .coerceIn(1, maxWidthPx.coerceAtLeast(1))
+
+/** Keep TV gutters proportional on compact/720p logical displays, with a safe edge margin. */
+internal fun tvSafePagePaddingDp(widthDp: Int, requestedDp: Int): Int =
+    if (widthDp < 760) minOf(requestedDp, (widthDp / 20).coerceAtLeast(16))
+    else requestedDp
