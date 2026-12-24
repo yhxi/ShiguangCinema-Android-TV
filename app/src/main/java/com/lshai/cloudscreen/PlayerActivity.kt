@@ -252,7 +252,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private var tvSubtitleSize = 0
     private var tvSubtitleBackground = -1
     private var tvSubtitleOffset = 0
-    private val tvPlayerPrefs by lazy { getSharedPreferences("tv_player_work_v1", MODE_PRIVATE) }
+    private val tvPlayerPrefs by lazy { getSharedPreferences(if (isTvDevice) "tv_player_work_v1" else "phone_player_work_v1", MODE_PRIVATE) }
     /** 选集面板（同一时间只会有一个） */
     private var episodeDialog: Dialog? = null
 
@@ -278,7 +278,6 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private lateinit var rootBox: FrameLayout
     /** 底部整条控制条（按钮行 + 进度行），全屏纯净模式 / 锁屏时整体隐藏 */
     private lateinit var bottomChrome: LinearLayout
-    private var nextHint: TextView? = null
     private var nextCancelledFor = -1
     private val tvNextCountdown = TvNextCountdown()
     private var tvCompletedItem: TvNextItem? = null
@@ -529,7 +528,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         sourceName = intent.getStringExtra(EXTRA_SOURCE_NAME).orEmpty()
         seriesTitle = seriesName.ifEmpty { singleLabel }
         coverUrl = intent.getStringExtra(EXTRA_COVER).orEmpty()
-        if (isTvDevice) loadTvPlayerSettings()
+        loadTvPlayerSettings()
         loadSubtitleForCurrent()
 
         // 恢复上次调好的亮度：窗口级亮度只对当前窗口有效，不主动恢复就会退回系统亮度，
@@ -561,10 +560,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
-        if (isTvDevice) {
-            applyAspect(tvWorkAspect)
-            applyTvSubtitleStyle()
-        }
+        applyAspect(tvWorkAspect)
+        applyTvSubtitleStyle()
         // 画面手势（手机）：
         //   · 轻点中间竖带 → 播放/暂停
         //   · 轻点左右 → 唤出/收起控制条
@@ -990,7 +987,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             showActions()
         })
         actionBar.addView(actionButton("重播") {
-            if (isTvDevice) resetAutoNextState()
+            resetAutoNextState()
             player?.seekTo(currentIndex, 0L)
             player?.play()
             showActions()
@@ -1161,7 +1158,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                     }
                 })
                 exo.setPlaybackSpeed(configuredSpeed())
-                exo.pauseAtEndOfMediaItems = (isTvDevice && tvForeground) || !prefs.autoNext
+                exo.pauseAtEndOfMediaItems = (tvForeground && (isTvDevice || !inPipMode())) || !prefs.autoNext
 
                 exo.addListener((object : Player.Listener {
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -1169,11 +1166,11 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                         handler.removeCallbacks(retryPlayback)
                         if (sourceSwitchJob != null) return
                         val previousIndex = currentIndex
-                        if (isTvDevice && reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previousIndex != exo.currentMediaItemIndex) {
+                        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previousIndex != exo.currentMediaItemIndex) {
                             markTvEpisodeFinished(previousIndex)
                         }
                         currentIndex = exo.currentMediaItemIndex
-                        if (isTvDevice && previousIndex != currentIndex) resetAutoNextState()
+                        if (previousIndex != currentIndex) resetAutoNextState()
                         if (recoveryPoint?.matches(currentUrl(), currentIndex) != true) {
                             recoveryPoint = null
                             awaitingNetwork = false
@@ -1243,21 +1240,19 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                             handler.postDelayed(hideAfterBuffering, 3_000L)
                         }
                         if (playbackState == Player.STATE_ENDED && sourceSwitchJob == null) {
-                            if (isTvDevice && currentIndex == exo.currentMediaItemIndex) markTvEpisodeFinished(currentIndex)
+                            if (currentIndex == exo.currentMediaItemIndex) markTvEpisodeFinished(currentIndex)
                             rememberCurrentPlaybackSource()
                             prefs.clearProgress(currentUrl())
                             // 跨源那份也要清，否则换源重看会从片尾开始
                             prefs.clearEpisodeProgress(skipKey(), currentIndex)
-                            if (isTvDevice) {
-                                val item = tvCurrentItem()
-                                handler.post { requestTvNext(item) }
-                            }
+                            val item = tvCurrentItem()
+                            handler.post { requestTvNext(item) }
                         }
                         updateChrome()
                     }
 
                     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                        if (isTvDevice && !playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+                        if (!playWhenReady && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
                             if (sourceSwitchJob == null && currentIndex == exo.currentMediaItemIndex) markTvEpisodeFinished(currentIndex)
                             val item = tvCurrentItem()
                             handler.post { requestTvNext(item) }
@@ -1265,7 +1260,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                     }
 
                     override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
-                        if (isTvDevice && reason == Player.DISCONTINUITY_REASON_SEEK && tvCompletedItem == tvCurrentItem() &&
+                        if (reason == Player.DISCONTINUITY_REASON_SEEK && tvCompletedItem == tvCurrentItem() &&
                             exo.duration > 0L && newPosition.positionMs < exo.duration - 1000L) {
                             tvCompletedItem = null
                             hideNextHint()
@@ -1346,7 +1341,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                                     }
 
                     override fun onTracksChanged(tracks: Tracks) {
-                        if (isTvDevice && sourceSwitchJob == null) applyTvSubtitleChoice(exo, tracks)
+                        if (sourceSwitchJob == null) applyTvSubtitleChoice(exo, tracks)
                     }
                 }).also { activityPlayerListener = it })
 
@@ -1431,87 +1426,29 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
     /* ------------------------------------------------------ 片尾自动连播提示 */
 
-    /** 片尾多少毫秒开始浮出倒计时。3 秒太短（数字只跳两下），6 秒留得住反应时间 */
-    private val nextHintWindowMs = 6_000L
-
-    private fun updateNextHint() {
-        if (isTvDevice) {
-            updateTvNextCountdown()
-            return
-        }
-        if (locked) {
-            hideNextHint()
-            return
-        }
-        val p = player
-        val canNext = prefs.autoNext && urls.size > 1 && currentIndex + 1 in urls.indices
-        if (p == null || !canNext || p.playbackState != Player.STATE_READY || !p.isPlaying) {
-            hideNextHint()
-            return
-        }
-        if (nextCancelledFor == currentIndex) {
-            hideNextHint()
-            return
-        }
-        val duration = p.duration
-        if (duration <= 0) {
-            hideNextHint()
-            return
-        }
-        val remain = duration - p.currentPosition
-        if (remain < 0 || remain > nextHintWindowMs) {
-            hideNextHint()
-            return
-        }
-        val secs = ((remain + 999) / 1000).toInt().coerceAtLeast(1)
-        showNextHint("${secs} 秒后播放第 ${currentIndex + 2} 集 · 返回取消 · 下键选集")
-    }
-
-    private fun showNextHint(text: String) {
-        if (!::rootBox.isInitialized) return
-        val tv = nextHint ?: TextView(this).apply {
-            setTextColor(android.graphics.Color.WHITE)
-            setTextSize(15f)
-            setPadding(dp(20), dp(10), dp(20), dp(10))
-            background = GradientDrawable().apply {
-                setColor(0xD910141C.toInt())
-                cornerRadius = dp(20).toFloat()
-            }
-            rootBox.addView(
-                this,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
-                ).apply { bottomMargin = dp(120) },
-            )
-        }.also { nextHint = it }
-        tv.text = text
-        tv.visibility = View.VISIBLE
-    }
+    /** Native end-of-item event drives countdown on TV and foreground phone playback. */
+    private fun updateNextHint() = updateTvNextCountdown()
 
     private fun hideNextHint() {
-        nextHint?.visibility = View.GONE
-        if (isTvDevice) {
-            tvNextCountdown.clear()
-            val hadFocus = tvNextPanel?.hasFocus() == true
-            tvNextPanel?.visibility = View.GONE
-            if (hadFocus && !locked && ::playerView.isInitialized) playerView.requestFocus()
-        }
+        tvNextCountdown.clear()
+        val hadFocus = isTvDevice && tvNextPanel?.hasFocus() == true
+        tvNextPanel?.visibility = View.GONE
+        if (hadFocus && !locked && ::playerView.isInitialized) playerView.requestFocus()
     }
 
     private fun tvCurrentItem() = TvNextItem(currentUrl(), currentIndex)
 
     private fun tvBoundaries() {
-        if (!isTvDevice) return
-        player?.pauseAtEndOfMediaItems = (tvForeground && !locked) || !prefs.autoNext ||
+        val showCountdown = if (isTvDevice) tvForeground && !locked
+            else phonePlaybackShowsCountdown(tvForeground, locked, inPipMode())
+        player?.pauseAtEndOfMediaItems = showCountdown || !prefs.autoNext ||
             nextCancelledFor == currentIndex || stopAtEpisodeEnd
     }
 
     /** Called only from Media3's natural item-end event, never from a near-end polling estimate. */
     private fun requestTvNext(item: TvNextItem) {
         val p = player ?: return
-        if (!isTvDevice || !tvForeground || isFinishing || isDestroyed || item != tvCurrentItem() ||
+        if ((!isTvDevice && inPipMode()) || !tvForeground || isFinishing || isDestroyed || item != tvCurrentItem() ||
             p.currentMediaItemIndex != currentIndex || sourceSwitchJob != null || tvCompletedItem == item) return
         if (p.playWhenReady && p.playbackState != Player.STATE_ENDED) return
         tvCompletedItem = item
@@ -1565,16 +1502,26 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 setColor(0xED172924.toInt()); cornerRadius = dp(18).toFloat(); setStroke(dp(1), 0x807AB4A4.toInt())
             }
             tvNextLabel = TextView(this@PlayerActivity).apply {
-                setTextSize(19f); setTextColor(Color.WHITE)
+                setTextSize(if (isTvDevice) 19f else 15f); setTextColor(Color.WHITE)
                 setPadding(dp(5), dp(2), dp(5), dp(8))
             }
             addView(tvNextLabel)
             val row = LinearLayout(this@PlayerActivity).apply { gravity = Gravity.END }
-            tvNextPlay = actionButton("立即播放") { playTvNextNow() }.also { row.addView(it) }
-            tvNextCancel = actionButton("取消连播") { cancelAutoNext() }.also { row.addView(it) }
+            tvNextPlay = actionButton("立即播放") { playTvNextNow() }.also { button ->
+                if (!isTvDevice) button.minHeight = dp(48)
+                row.addView(button)
+            }
+            tvNextCancel = actionButton("取消连播") { cancelAutoNext() }.also { button ->
+                if (!isTvDevice) button.minHeight = dp(48)
+                row.addView(button)
+            }
             addView(row, LinearLayout.LayoutParams(-1, -2))
-            rootBox.addView(this, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.END).apply {
-                bottomMargin = dp(102); rightMargin = dp(48)
+            rootBox.addView(this, FrameLayout.LayoutParams(
+                if (isTvDevice) -2 else minOf(dp(400), resources.displayMetrics.widthPixels - dp(24)), -2,
+                Gravity.BOTTOM or (if (isTvDevice) Gravity.END else Gravity.CENTER_HORIZONTAL)
+            ).apply {
+                bottomMargin = dp(if (isTvDevice) 102 else 104)
+                if (isTvDevice) rightMargin = dp(48)
             })
             visibility = View.GONE
         }.also { tvNextPanel = it }
@@ -1584,7 +1531,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         if (panel.visibility != View.VISIBLE) {
             if (isActionBarVisible()) closeActionBar()
             panel.visibility = View.VISIBLE
-            tvNextPlay?.requestFocus()
+            if (isTvDevice) tvNextPlay?.requestFocus()
         }
     }
 
@@ -1613,16 +1560,14 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         nextCancelledFor = currentIndex
         player?.pauseAtEndOfMediaItems = true
         hideNextHint()
-        toast(if (isTvDevice && tvCompletedItem == tvCurrentItem()) "已取消连播，本集已结束" else "已取消自动播放，本集播完会停下")
+        toast(if (tvCompletedItem == tvCurrentItem()) "已取消连播，本集已结束" else "已取消自动播放，本集播完会停下")
     }
 
     /** 换集/重播时重置：连播能力跟着当集状态走 */
     private fun resetAutoNextState() {
         nextCancelledFor = -1
-        if (isTvDevice) {
-            tvCompletedItem = null
-            tvBoundaries()
-        } else player?.pauseAtEndOfMediaItems = !prefs.autoNext
+        tvCompletedItem = null
+        tvBoundaries()
         hideNextHint()
     }
 
@@ -2339,7 +2284,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
      * playback; submenu back returns to its corresponding row. Android retains touch/mobile dialogs.
      */
     private fun showTvQuickPanel(startSection: String = "main") {
-        if (!isTvDevice || locked || isFinishing || isDestroyed || tvQuickDialog?.isShowing == true) return
+        if (locked || isFinishing || isDestroyed || tvQuickDialog?.isShowing == true || (!isTvDevice && inPipMode())) return
         val p = player ?: return
         val previousFocus = currentFocus
         val dialog = Dialog(this).apply {
@@ -2357,7 +2302,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         }
         content.addView(title)
         val desc = TextView(this).apply {
-            text = "↑ ↓ 选择 · OK 确认 · 返回"
+            text = if (isTvDevice) "↑ ↓ 选择 · OK 确认 · 返回" else "轻触选择 · 即时生效"
             setTextSize(14f); setTextColor(0xFFB4D9CC.toInt())
             setPadding(dp(8), 0, dp(8), dp(10))
         }
@@ -2376,6 +2321,12 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 maxLines = 2
                 setPadding(dp(14), dp(6), dp(14), dp(6))
                 minHeight = dp(48)
+                if (!isTvDevice) {
+                    isFocusableInTouchMode = false
+                    if (selected) background = GradientDrawable().apply {
+                        setColor(0xFF416D60.toInt()); cornerRadius = dp(10).toFloat()
+                    }
+                }
             }
             choices.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
             if (target == null || selected) target = row
@@ -2399,6 +2350,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 "subtitleSize" -> "字幕大小"
                 "subtitleBackground" -> "字幕背景"
                 "subtitleOffset" -> "字幕位置"
+                "aspect" -> "显示比例"
                 else -> "快捷设置"
             }
             when (next) {
@@ -2406,6 +2358,14 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                     val current = p.playbackParameters.speed
                     for (value in listOf(.5f, .75f, 1f, 1.25f, 1.5f, 2f)) addRow(speedLabel(value), kotlin.math.abs(current - value) < .01f) {
                         p.setPlaybackSpeed(value); saveTvSpeed(value); updateSpeedAction(); render("main")
+                    }
+                }
+                "aspect" -> {
+                    listOf("适应屏幕", "裁切铺满", "拉伸铺满").forEachIndexed { i, label ->
+                        addRow(label, aspectMode == i) {
+                            saveWorkAspect(i)
+                            render("main")
+                        }
                     }
                 }
                 "quality" -> {
@@ -2471,6 +2431,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                     addRow("倍速    ${speedLabel(p.playbackParameters.speed)}", preferredMainRow == "speed") { render("speed") }
                     addRow("清晰度    ${currentQualityLabel()}", preferredMainRow == "quality") { render("quality") }
                     addRow("字幕    ${subtitleStatus()}", preferredMainRow == "subtitle") { render("subtitle") }
+                    if (!isTvDevice) addRow("显示比例 · " + listOf("适应屏幕", "裁切铺满", "拉伸铺满")[aspectMode], preferredMainRow == "aspect") { render("aspect") }
                     addRow("恢复本片默认播放设置") {
                         resetTvWorkSettings(p); render("main")
                     }
@@ -2479,7 +2440,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             }
             if (next != "main") addRow("‹ 返回快捷设置") { render("main") }
             val focus = target
-            content.post { if (dialog.isShowing && focus?.isAttachedToWindow == true) focus.requestFocus() }
+            if (isTvDevice) content.post { if (dialog.isShowing && focus?.isAttachedToWindow == true) focus.requestFocus() }
         }
         tvQuickDialog = dialog
         dialog.setContentView(content)
@@ -2487,8 +2448,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             if (tvQuickDialog === dialog) tvQuickDialog = null
             if (!isFinishing && !isDestroyed && tvForeground) rootBox.post {
                 if (tvQuickDialog == null && !locked && errorActions == null) {
-                    if (isActionBarVisible() && previousFocus?.isShown == true) previousFocus.requestFocus()
-                    else playerView.requestFocus()
+                    if (isTvDevice) {
+                        if (isActionBarVisible() && previousFocus?.isShown == true) previousFocus.requestFocus()
+                        else playerView.requestFocus()
+                    } else showProgress()
                 }
             }
         }
@@ -2506,14 +2469,20 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 setColor(0xF0172823.toInt()); cornerRadius = dp(16).toFloat()
                 setStroke(dp(1), 0x667AB4A4)
             })
-            setLayout(minOf(dp(410), (resources.displayMetrics.widthPixels * .48f).toInt()),
-                minOf(dp(510), (resources.displayMetrics.heightPixels * .88f).toInt()))
-            setGravity(Gravity.END or Gravity.CENTER_VERTICAL)
-            attributes = attributes.apply { x = dp(30) }
+            if (isTvDevice) {
+                setLayout(minOf(dp(410), (resources.displayMetrics.widthPixels * .48f).toInt()),
+                    minOf(dp(510), (resources.displayMetrics.heightPixels * .88f).toInt()))
+                setGravity(Gravity.END or Gravity.CENTER_VERTICAL)
+                attributes = attributes.apply { x = dp(30) }
+            } else {
+                setLayout(minOf(dp(560), resources.displayMetrics.widthPixels),
+                    minOf(dp(520), (resources.displayMetrics.heightPixels * .76f).toInt()))
+                setGravity(Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)
+            }
             setDimAmount(.18f)
             addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
         }
-        target?.requestFocus()
+        if (isTvDevice) target?.requestFocus()
     }
 
     private fun showMoreMenu() {
@@ -2534,8 +2503,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             "清晰度：${currentQualityLabel()}",
             if (skipOutroForUrl == currentUrl()) "本集恢复自动跳片尾" else "本集暂不跳片尾",
             "片头 / 片尾设置",
-        ) + (if (isTvDevice) arrayOf("快捷设置", "播放诊断") else emptyArray<String>())
-        val positions = if (isTvDevice) listOf(-1, 1, 2, 3, 4, 16, 5, -2, 6, 7, 8, 12, 13, -3, 9, 14, 15, 17, 0) else items.indices.toList()
+        ) + (if (isTvDevice) arrayOf("快捷设置", "播放诊断") else arrayOf("快捷设置"))
+        val positions = if (isTvDevice) listOf(-1, 1, 2, 3, 4, 16, 5, -2, 6, 7, 8, 12, 13, -3, 9, 14, 15, 17, 0) else listOf(16) + (0..15).toList()
         val labels = positions.map { when (it) {
             -1 -> "── 播放与选集 ──"
             -2 -> "── 画质与声音 ──"
@@ -2568,7 +2537,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                         showProgress()
                     }
                     2 -> {
-                        if (isTvDevice) resetAutoNextState()
+                        resetAutoNextState()
                         player?.seekTo(currentIndex, 0L)
                         player?.play()
                         showProgress()
@@ -2639,7 +2608,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                     3 -> sleepUntil = SystemClock.elapsedRealtime() + 60 * 60_000L
                     4 -> sleepUntil = SystemClock.elapsedRealtime() + 90 * 60_000L
                 }
-                if (isTvDevice) tvBoundaries()
+                tvBoundaries()
                 val msg = when {
                     stopAtEpisodeEnd -> "本集播完就暂停，不会自动连播"
                     sleepUntil > 0L -> "已设定：${options[which]}自动暂停"
@@ -2657,7 +2626,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         if (sleepUntil <= 0L) return
         if (SystemClock.elapsedRealtime() < sleepUntil) return
         sleepUntil = 0L
-        if (isTvDevice && tvNextCountdown.item != null) {
+        if (tvNextCountdown.item != null) {
             nextCancelledFor = currentIndex
             hideNextHint()
         }
@@ -2680,11 +2649,9 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         if (dur <= 0L) return
         if (dur - p.currentPosition > 400L) return
         stopAtEpisodeEnd = false
-        if (isTvDevice) {
-            nextCancelledFor = currentIndex
-            hideNextHint()
-            tvBoundaries()
-        }
+        nextCancelledFor = currentIndex
+        hideNextHint()
+        tvBoundaries()
         p.pause()
         toast("本集播完，已按定时关闭暂停")
         showProgress()
@@ -2751,6 +2718,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             gestureHud?.visibility = View.GONE
         } else {
             showProgress()
+        }
+        if (!isTvDevice) {
+            tvQuickDialog?.dismiss()
+            tvBoundaries()
         }
     }
 
@@ -2902,7 +2873,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
     /** A successfully verified same-work switch keeps the current preference under its new provider identity. */
     private fun rememberVerifiedTvWorkIdentity() {
-        if (!isTvDevice || sourceUrl.isBlank() || vodId.isBlank()) return
+        if (sourceUrl.isBlank() || vodId.isBlank()) return
         val verifiedKey = tvPlaybackWorkKey(seriesName.ifBlank { singleLabel }, workYear, workType, sourceUrl, vodId, currentUrl()) ?: return
         if (verifiedKey == tvWorkKey) return
         tvWorkKey = verifiedKey
@@ -2915,7 +2886,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             .apply()
     }
 
-    private fun configuredSpeed(): Float = if (isTvDevice) tvWorkSpeed else prefs.playbackSpeed
+    private fun configuredSpeed(): Float = tvWorkSpeed
 
     private fun saveTvSpeed(value: Float) {
         tvWorkSpeed = value
@@ -3025,23 +2996,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         if (kotlin.math.abs(speed - 1f) < 0.01f) "倍速" else "倍速 " + speedLabel(speed)
 
     private fun showSpeedMenu() {
-        if (isTvDevice) { showTvQuickPanel("speed"); return }
-        val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-        val labels = speeds.map { speedLabel(it) }
-        val cur = speeds.indexOfFirst {
-            kotlin.math.abs(it - (player?.playbackParameters?.speed ?: 1f)) < 0.01f
-        }
-        playerDialogBuilder()
-            .setTitle("播放倍速")
-            .setSingleChoiceItems(labels.toTypedArray(), cur.coerceAtLeast(-1)) { d, which ->
-                player?.setPlaybackSpeed(speeds[which])
-                prefs.playbackSpeed = speeds[which]
-                updateSpeedAction()
-                d.dismiss()
-                showProgress()
-            }
-            .setNegativeButton("取消", null)
-            .show()
+        showTvQuickPanel("speed")
     }
 
     private fun showDecodeMenu() {
@@ -3060,16 +3015,19 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             .show().also(::styleTvPlayerDialog)
     }
 
+    private fun saveWorkAspect(which: Int) {
+        tvWorkAspect = which
+        tvWorkKey?.let { tvPlayerPrefs.edit().putInt("$it.aspect", which).apply() }
+        applyAspect(which)
+    }
+
     private fun showAspectMenu() {
+        if (!isTvDevice) { showTvQuickPanel("aspect"); return }
         val names = arrayOf("适应屏幕", "裁切铺满", "拉伸铺满")
         playerDialogBuilder()
             .setTitle("显示比例")
             .setSingleChoiceItems(names, aspectMode) { d, which ->
-                if (isTvDevice) {
-                    tvWorkAspect = which
-                    tvWorkKey?.let { tvPlayerPrefs.edit().putInt("$it.aspect", which).apply() }
-                }
-                applyAspect(which)
+                saveWorkAspect(which)
                 d.dismiss()
             }
             .setNegativeButton("取消", null)
@@ -3136,7 +3094,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
     private fun exitPureFullscreen() {
         pureMode = false
-        applyAspect(if (isTvDevice) tvWorkAspect else 0)
+        applyAspect(tvWorkAspect)
         showProgress()
         toast("已退出全屏")
     }
@@ -3199,7 +3157,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         if (locked) return
         locked = true
         hideNextHint()
-        if (isTvDevice) tvBoundaries()
+        tvBoundaries()
         handler.removeCallbacks(uiTick)
         handler.removeCallbacks(hideUi)
         handler.removeCallbacks(hideActions)
@@ -3233,7 +3191,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     private fun unlockScreen() {
         if (!locked) return
         locked = false
-        if (isTvDevice) tvBoundaries()
+        tvBoundaries()
         lockOverlay?.let { v -> (v.parent as? ViewGroup)?.removeView(v) }
         lockOverlay = null
         lockButton?.apply {
@@ -3526,12 +3484,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             return
         }
         prefs.saveSubtitle(currentUrl(), uri.toString(), name, mime)
-        if (isTvDevice) {
-            saveTvSubtitleChoice(TvSubtitleChoice())
-            player?.let { p ->
-                p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                    .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
-            }
+        saveTvSubtitleChoice(TvSubtitleChoice())
+        player?.let { p ->
+            p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
         }
         loadSubtitleForCurrent()
         toast("已挂载：$name，正在生效…")
@@ -3643,12 +3599,12 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                 val o = opts[which]
                 val b = p.trackSelectionParameters.buildUpon()
                 if (o.disableText) {
-                    if (isTvDevice) saveTvSubtitleChoice(TvSubtitleChoice(off = true))
+                    saveTvSubtitleChoice(TvSubtitleChoice(off = true))
                     b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 } else {
                     val g = o.group ?: return@setItems
                     if (g.type == C.TRACK_TYPE_TEXT) {
-                        if (isTvDevice) rememberTvTrack(g.getTrackFormat(o.trackIndex))
+                        rememberTvTrack(g.getTrackFormat(o.trackIndex))
                         b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                     }
                     b.setOverrideForType(TrackSelectionOverride(g.mediaTrackGroup, o.trackIndex))
@@ -4008,6 +3964,9 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         }
         if (seriesName.isEmpty()) seriesName = parseSeriesName(singleLabel)
         if (seriesTitle == singleLabel) seriesTitle = seriesName.ifEmpty { singleLabel }
+        if (!isTvDevice && keepPosition && list.getOrNull(idx) == p.currentMediaItem?.localConfiguration?.uri?.toString()) {
+            rememberVerifiedTvWorkIdentity()
+        }
         // 先把剧集信息写进历史，下一次续播就不用再回查
         persistProgress()
 
@@ -4131,12 +4090,12 @@ class PlayerActivity : EdgeSwipeBackActivity() {
 
         val columns = when {
             isTvDevice -> (resources.configuration.screenWidthDp / 100).coerceIn(5, 10)
-            resources.configuration.screenWidthDp >= 960 -> 12
-            resources.configuration.screenWidthDp >= 720 -> 9
-            resources.configuration.screenWidthDp >= 480 -> 6
-            else -> 5
+            resources.configuration.screenWidthDp >= 960 -> 10
+            resources.configuration.screenWidthDp >= 720 -> 8
+            resources.configuration.screenWidthDp >= 480 -> 5
+            else -> 4
         }
-        val cellHeight = dp(if (isTvDevice) 58 else 46)
+        val cellHeight = dp(58)
         val gap = dp(8)
         val rowHeight = cellHeight + gap
 
@@ -4151,14 +4110,15 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             if (isTvDevice) setTypeface(null, android.graphics.Typeface.BOLD)
             setPadding(0, 0, 0, dp(10))
         })
-        if (isTvDevice) content.addView(TextView(this).apply {
-            text = "浅绿底：当前播放   ·   已看：播完   ·   未看完：有进度   ·   无记录≠未看"
+        content.addView(TextView(this).apply {
+            text = if (isTvDevice) "浅绿底：当前播放   ·   已看：播完   ·   未看完：有进度   ·   无记录≠未看"
+                else "浅绿：当前播放 · 已看：播完 · 无记录：尚无可靠记录"
             setTextColor(0xFFB4D9CC.toInt())
             setTextSize(14f)
             setPadding(0, 0, 0, dp(12))
         })
 
-        tvPickerStates = if (isTvDevice) tvPickerEpisodeStates() else emptyList()
+        tvPickerStates = tvPickerEpisodeStates()
         epColumns = columns
         epRowHeight = rowHeight
         epPageCount = (urls.size + epPageSize - 1) / epPageSize
@@ -4214,15 +4174,13 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
         )
         // 只有一页时不必占用视线
-        if (isTvDevice) {
-            // Only move the focus; clicking the highlighted episode is still required to play.
-            val jump = tvEpisodeJump(tvPickerStates, currentIndex)
-            if (jump != null) content.addView(pagerButton(jump.label) {
-                val target = tvEpisodeJump(tvPickerStates, currentIndex)
-                if (target != null) focusTvEpisodeIndex(target.index)
-                else toast("没有可定位的集数")
-            }, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(8) })
-        }
+        // Move to the candidate without auto-playing it (touch and remote both confirm).
+        val jump = tvEpisodeJump(tvPickerStates, currentIndex)
+        if (jump != null) content.addView(pagerButton(jump.label) {
+            val target = tvEpisodeJump(tvPickerStates, currentIndex)
+            if (target != null) focusTvEpisodeIndex(target.index)
+            else toast("没有可定位的集数")
+        }, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(8) })
         pagerRow.visibility = if (epPageCount > 1) View.VISIBLE else View.GONE
         content.addView(pagerRow)
 
@@ -4326,10 +4284,10 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                     text = if (state != null) (idx + 1).toString() + "\n" + state.label else if (watched) (idx + 1).toString() + "·" else (idx + 1).toString()
                     tag = idx
                     gravity = Gravity.CENTER
-                    setTextSize(if (isTvDevice) 14f else 15f)
+                    setTextSize(14f)
                     isFocusable = true
                     isFocusableInTouchMode = true
-                    layoutParams = LinearLayout.LayoutParams(0, dp(if (isTvDevice) 58 else 46), 1f).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(58), 1f).apply {
                         rightMargin = dp(8)
                     }
                     setOnClickListener {
@@ -4603,7 +4561,6 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     }
 
     private fun markTvEpisodeFinished(index: Int) {
-        if (!isTvDevice) return
         val url = urls.getOrNull(index) ?: return
         prefs.recordTvEpisodeEvidence(url, workProgressSeries(skipKey(), workYear), sourceUrl, vodId, TvEpisodeState.FINISHED)
     }
@@ -4619,13 +4576,13 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             val url = currentUrl()
             if (url.isEmpty()) return
             if (p.currentMediaItemIndex != currentIndex) return
-            if (isTvDevice && tvCompletedItem == tvCurrentItem()) {
+            if (tvCompletedItem == tvCurrentItem()) {
                 // Do not overwrite cleared end-of-item progress with a paused last-frame snapshot.
                 if (p.playbackState == Player.STATE_ENDED || p.duration <= 0L || p.duration - p.currentPosition <= 1000L) return
                 tvCompletedItem = null // a deliberate seek/replay before the end
             }
             val valid = p.playbackState == Player.STATE_READY && p.playerError == null
-            if (isTvDevice && valid && recoveryPoint == null) {
+            if (valid && recoveryPoint == null) {
                 tvEpisodeSnapshot(p.currentPosition, p.duration)?.let { state ->
                     prefs.recordTvEpisodeEvidence(url, workProgressSeries(skipKey(), workYear), sourceUrl, vodId, state)
                 }
@@ -4878,7 +4835,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     }
 
     override fun onBackPressed() {
-        if (isTvDevice && tvNextCountdown.item != null) { cancelAutoNext(); return }
+        if (tvNextCountdown.item != null) { cancelAutoNext(); return }
         if (locked) {
             if (isTvDevice) unlockScreen() else lockHint()
             return
@@ -5035,7 +4992,6 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             sourcePriority(it.url, preferred, prefs.playbackSourceFailedAt(season, it.url), now)
         }
         val wasPlaying = recoveryPoint?.takeIf { it.matches(playing, index) }?.shouldPlay ?: p.playWhenReady
-        val originalPauseAtEnd = p.pauseAtEndOfMediaItems
         val sleepDeadline = sleepUntil
         persistProgress(force = true)
         handler.removeCallbacks(retryPlayback)
@@ -5044,8 +5000,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         hideNextHint()
         p.pause()
 
-        val tvProgress = if (isTvDevice) TvSourceSwitchProgress(sources.size) else null
-        val sourceLabel = if (isTvDevice) vodDiagnosticSourceLabel(sourceName, sourceUrl, configuredSources) else ""
+        val tvProgress: TvSourceSwitchProgress? = TvSourceSwitchProgress(sources.size)
+        val sourceLabel = vodDiagnosticSourceLabel(sourceName, sourceUrl, configuredSources)
         val positionLabel = formatTime(position)
         val dialog = playerDialogBuilder()
             .setTitle("正在换源")
@@ -5220,7 +5176,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                         awaitingNetwork = false
                         if (nextCancelledFor == index) nextCancelledFor = currentIndex
                         hasError = false
-                        if (isTvDevice && player === p) {
+                        if (player === p) {
                             rememberVerifiedTvWorkIdentity()
                             applyTvSubtitleChoice(p, p.currentTracks)
                         }
@@ -5236,7 +5192,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
                             showPlaybackErrorActions("当前来源暂时不可用，可以重试或换源")
                         }
                     }
-                    if (isTvDevice) tvBoundaries() else p.pauseAtEndOfMediaItems = originalPauseAtEnd
+                    tvBoundaries()
                     baseText = labelFor(currentIndex)
                     titleText.text = baseText
                     titleText.setTextColor(0xFFCBD5E1.toInt())
@@ -5372,10 +5328,8 @@ class PlayerActivity : EdgeSwipeBackActivity() {
             if (child && ChildrenQuota.remaining(this@PlayerActivity) <= 0L && !quotaDialogShown) {
                 quotaDialogShown = true
                 sourceSwitchJob?.cancel()
-                if (isTvDevice) {
-                    if (tvNextCountdown.item != null) { nextCancelledFor = currentIndex; hideNextHint() }
-                    tvQuickDialog?.dismiss()
-                }
+                if (tvNextCountdown.item != null) { nextCancelledFor = currentIndex; hideNextHint() }
+                tvQuickDialog?.dismiss()
                 persistProgress()
                 ChildrenQuota.locked(this@PlayerActivity, onClose = { finish() }) { quotaDialogShown = false; if (ChildrenQuota.remaining(this@PlayerActivity) > 0) player?.play() }
             }
@@ -5395,18 +5349,18 @@ class PlayerActivity : EdgeSwipeBackActivity() {
         handler.removeCallbacks(quotaWatch)
         handler.post(quotaWatch)
         super.onStart()
-        if (isTvDevice) { tvForeground = true; tvBoundaries() }
+        tvForeground = true; tvBoundaries()
         live = this
         hidePlaybackNotification()
         handler.post(nextTick)
     }
 
     override fun onStop() {
+        tvForeground = false
+        tvQuickDialog?.dismiss()
+        if (tvNextCountdown.item != null) { nextCancelledFor = currentIndex; hideNextHint() }
+        tvBoundaries()
         if (isTvDevice) {
-            tvForeground = false
-            tvQuickDialog?.dismiss()
-            if (tvNextCountdown.item != null) { nextCancelledFor = currentIndex; hideNextHint() }
-            tvBoundaries()
             if (tvSeekBurst.isPending) commitTvSeek()
             cancelTvSeek()
             tvDirectKeys.clear()
@@ -5431,7 +5385,7 @@ class PlayerActivity : EdgeSwipeBackActivity() {
     }
 
     override fun onDestroy() {
-        if (isTvDevice) { tvForeground = false; tvQuickDialog?.dismiss(); hideNextHint() }
+        tvForeground = false; tvQuickDialog?.dismiss(); hideNextHint()
         sourceSwitchScope.cancel()
         if (Build.VERSION.SDK_INT >= 33) {
             backGestureCallback?.let { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it) }
