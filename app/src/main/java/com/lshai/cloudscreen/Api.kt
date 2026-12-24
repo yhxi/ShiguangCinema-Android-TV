@@ -91,7 +91,10 @@ data class VideoInfo(
 
 data class Detail(val episodes: List<String>, val info: VideoInfo, val episodeLabels: List<String> = emptyList())
 
-data class DoubanItem(val title: String, val cover: String, val rating: String, val subjectId: String = "")
+data class DoubanItem(
+    val title: String, val cover: String, val rating: String, val subjectId: String = "",
+    val year: String = "", val mediaKind: String = "", val summary: String = "",
+)
 
 data class SearchResult(val items: List<SearchItem>, val failures: Int, val failedSourceUrls: Set<String> = emptySet())
 
@@ -596,11 +599,26 @@ internal fun parseDouban(root: JSONObject): List<DoubanItem> {
         ?: JSONArray()
     return (0 until arr.length()).mapNotNull { i ->
         val o = arr.optJSONObject(i) ?: return@mapNotNull null
+        fun optionalText(limit: Int, vararg names: String): String = names.firstNotNullOfOrNull { name ->
+            val v = o.opt(name)
+            val text = when (v) {
+                is String, is Number -> v.toString()
+                else -> ""
+            }
+            recommendationText(text, limit).takeIf { it.isNotEmpty() }
+        }.orEmpty()
+        val genres = o.optJSONArray("genres")?.let { a ->
+            (0 until minOf(a.length(), 4)).mapNotNull { j -> (a.opt(j) as? String)?.let { recommendationText(it, 20) } }
+                .filter { it.isNotBlank() }.joinToString(" / ")
+        }.orEmpty()
         DoubanItem(
             title = o.optString("title", o.optString("name", "")),
             cover = o.optString("cover", o.optString("pic", o.optString("img", ""))),
             rating = o.optString("rating", o.optString("rate", "")),
             subjectId = o.optString("id", "").takeUnless { it == "null" }.orEmpty(),
+            year = optionalText(16, "year", "release_year", "releaseYear"),
+            mediaKind = optionalText(44, "mediaKind", "media_type", "type", "category", "genre").ifBlank { recommendationText(genres, 44) },
+            summary = optionalText(210, "summary", "synopsis", "description", "desc", "intro"),
         )
     }
 }

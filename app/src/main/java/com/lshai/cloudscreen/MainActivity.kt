@@ -100,7 +100,18 @@ class MainActivity : EdgeSwipeBackActivity() {
             packageManager.hasSystemFeature("android.software.leanback")
     }
     private val compact: Boolean get() = !isTvDevice && resources.configuration.screenWidthDp < 600
-    private fun pagePad(tvDp: Int): Int = dp(if (compact) 16 else if (isTvDevice) tvSafePagePaddingDp(resources.configuration.screenWidthDp, tvDp) else tvDp)
+    private fun pagePad(tvDp: Int): Int {
+        val width = resources.configuration.screenWidthDp
+        val base = if (compact) 16 else if (isTvDevice) tvSafePagePaddingDp(width, tvDp) else tvDp
+        return dp(if (adultTvDisplay) tvDisplayOptions().gutterDp(width, base) else base)
+    }
+    // Leave phone, child browsing (including child's search results/details), and live UI untouched.
+    private val adultTvDisplay: Boolean get() = isTvDevice && !currentScreen.startsWith("children") && !currentScreen.startsWith("live") &&
+        !(childrenSearchOrigin != null && currentScreen in listOf("results", "detail"))
+    private fun tvDisplayOptions(): TvDisplayOptions = if (::prefs.isInitialized)
+        TvDisplayOptions(prefs.tvDisplayFont, prefs.tvPosterDensity, prefs.tvSafeGutter) else TvDisplayOptions()
+    private fun tvAdultFontFactor(): Float = if (adultTvDisplay)
+        tvDisplayOptions().fontFactor(resources.configuration.screenWidthDp, resources.configuration.fontScale) else 1f
 
     private lateinit var prefs: Prefs
     private lateinit var api: Api
@@ -190,7 +201,11 @@ class MainActivity : EdgeSwipeBackActivity() {
     private var homeLoadingHint: View? = null
     private var homeTagFilterPending = false
     private var homeLastPrefetch: Triple<Int, Int, Int>? = null
-    private fun tvHomeLayout() = TvHomeLayout.forWidth(resources.configuration.screenWidthDp)
+    private fun tvHomeLayout() = tvDisplayOptions().homeLayout(resources.configuration.screenWidthDp)
+    private data class HomePreviewViews(val panel: LinearLayout, val title: TextView, val meta: TextView, val summary: TextView)
+    private var tvHomePreview: HomePreviewViews? = null
+    private var tvHomePreviewOwner: View? = null
+    private val tvHomePreviewItems = java.util.WeakHashMap<View, DoubanItem>()
     private fun distinctRecommendations(type: String, items: List<DoubanItem>) =
         if (isTvDevice) items.distinctBy { tvHomeWorkKey(type, it) } else items.distinctBy { it.title.trim() }
     private var homeLastHeaderFocus: View? = null
@@ -959,8 +974,30 @@ class MainActivity : EdgeSwipeBackActivity() {
      * 历史封面回填、连接成功补推荐）不淡入，否则滚动时会满屏闪。
      */
     private var lastRenderedScreen: String? = null
+    private data class AppliedTvTextSize(val basePx: Float, val appliedPx: Float)
+    private val appliedTvTextSizes = java.util.WeakHashMap<TextView, AppliedTvTextSize>()
+    private var tvFontLayoutListener: android.view.ViewTreeObserver.OnGlobalLayoutListener? = null
+
+    private fun applyTvTextSizeTree(view: View, scale: Float) {
+        if (view is TextView) {
+            val prior = appliedTvTextSizes[view]
+            val current = view.textSize
+            val base = if (prior != null && kotlin.math.abs(current - prior.appliedPx) < .5f) prior.basePx else current
+            val value = base * scale
+            if (kotlin.math.abs(value - current) >= .5f) {
+                view.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, value)
+                appliedTvTextSizes[view] = AppliedTvTextSize(base, value)
+            }
+        }
+        if (view is ViewGroup) for (i in 0 until view.childCount) applyTvTextSizeTree(view.getChildAt(i), scale)
+    }
 
     private fun setScreen(view: View, focusFirst: Boolean = true) {
+        tvFontLayoutListener?.let { listener ->
+            if (root.viewTreeObserver.isAlive) root.viewTreeObserver.removeOnGlobalLayoutListener(listener)
+        }
+        tvFontLayoutListener = null
+        if (currentScreen != "recommend") { tvHomePreview = null; tvHomePreviewOwner = null }
         navigationGrid = null
         navigationGridKeys = { emptyList() }
         if (currentScreen != "recommend") {
@@ -983,8 +1020,23 @@ class MainActivity : EdgeSwipeBackActivity() {
             cinemaTheme -> CinemaBackgroundDrawable()
             else -> SoftBackgroundDrawable()
         }
+        if (isTvDevice) {
+            val vertical = if (adultTvDisplay) dp(tvDisplayOptions().gutter.coerceIn(0, 2) * 6) else 0
+            root.setPadding(0, vertical, 0, vertical)
+        }
         root.addView(view, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val fontFactor = tvAdultFontFactor()
+        if (fontFactor != 1f) {
+            applyTvTextSizeTree(view, fontFactor)
+            // Recycler/Grid/List rows attach after their screen is built. Scale only visible
+            // text on layout, remembering the original size to avoid cumulative scaling.
+            val listener = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+                if (view.parent === root) applyTvTextSizeTree(view, fontFactor)
+            }
+            tvFontLayoutListener = listener
+            root.viewTreeObserver.addOnGlobalLayoutListener(listener)
+        }
         // 加载胶囊挂在 root 上，removeAllViews 会把它一起摘掉，这里重新挂回最上层
         if (busyBar?.visibility == View.VISIBLE) attachBusyBar()
         // 只有真的换页才算「世代」推进；同一页面的原地重绘（补封面、批量合并结果）不算，
@@ -1974,7 +2026,7 @@ class MainActivity : EdgeSwipeBackActivity() {
             if (origin == currentScreen) {
                 val originView = root.getChildAt(0)
                 scope.launch {
-                    if (historyTitle != null || origin == "history") {
+                    if (historyTitle != null || origin == "history" || (isTvDevice && origin == "favorites")) {
                         withContext(Dispatchers.IO) { prefs.awaitPendingPlaybackWrites() }
                     }
                     if (currentScreen != origin || root.getChildAt(0) !== originView) return@launch
@@ -1983,6 +2035,7 @@ class MainActivity : EdgeSwipeBackActivity() {
                         return@launch
                     }
                     if (origin == "history") refreshHistoryAfterPlayback?.invoke()
+                    if (isTvDevice && origin == "favorites") refreshFavoriteRows?.invoke()
                     focus?.post { if (focus.isAttachedToWindow && isTvDevice) focus.requestFocus() }
                 }
             }
@@ -2813,6 +2866,7 @@ class MainActivity : EdgeSwipeBackActivity() {
         setScreen(col)
     }
     private var tvSettingsCategory = 0
+    private var pendingTvDisplayRow: String? = null
 
     private fun showSetupCompact() {
         val col = LinearLayout(this).apply {
@@ -2929,12 +2983,34 @@ class MainActivity : EdgeSwipeBackActivity() {
                 .setNeutralButton("重置") { _, _ -> uiMonitor?.reset() }.show()
         }
         if (!isTvDevice) row("setup", "切换服务端", "选择预设服务端，输入密码连接") { showServerSettings() }
+        if (isTvDevice) {
+            section("电视显示")
+            fun displayOption(title: String, labels: List<String>, values: List<Int>, current: Int, save: (Int) -> Unit) {
+                val selected = values.indexOf(current).coerceAtLeast(0)
+                val label = row("setup", "$title：${labels[selected]}", "点击选择 · 仅成人电视界面生效") {
+                    AlertDialog.Builder(this).setTitle(title)
+                        .setSingleChoiceItems(labels.toTypedArray(), selected) { dialog, which ->
+                            dialog.dismiss()
+                            if (values[which] != current) {
+                                save(values[which])
+                                pendingTvDisplayRow = "tv-display:$title"
+                                showSetupCompact()
+                            }
+                        }.setNegativeButton("取消", null).show()
+                }
+                ((label.parent as? View)?.parent as? View)?.tag = "tv-display:$title"
+            }
+            displayOption("字体大小", listOf("较小", "标准", "较大"), listOf(-1, 0, 1), prefs.tvDisplayFont) { prefs.tvDisplayFont = it }
+            displayOption("海报密度", listOf("宽松", "标准", "紧凑"), listOf(-1, 0, 1), prefs.tvPosterDensity) { prefs.tvPosterDensity = it }
+            displayOption("屏幕边距", listOf("标准", "加宽", "更宽"), listOf(0, 1, 2), prefs.tvSafeGutter) { prefs.tvSafeGutter = it }
+        }
         section("维护工具")
         row("history", "观看备份", "迁移历史、收藏、点播片源、续播进度和片头片尾标记") { showViewingBackup() }
         row("history", "清理缓存", "管理本地缓存占用") { showClearCache() }
         row("search", "网络诊断", "检测连接和片源响应") {
             startActivity(Intent(this, NetDiagActivity::class.java))
         }
+        if (isTvDevice) row("tv", "播放诊断", "首帧耗时、缓冲次数与本进程内存") { TvVodDiagnostics.show(this) }
         row("history", "检查更新", "立即检查 GitHub 上的最新版本") { checkForUpdatesManually() }
         val hasCrash = CrashLog.read(this).isNotEmpty()
         row("history", "崩溃日志", if (hasCrash) "有记录，可复制排查" else "暂无记录") { showCrashLog() }
@@ -3002,7 +3078,11 @@ class MainActivity : EdgeSwipeBackActivity() {
             }
             render()
             setScreen(col, focusFirst = false)
-            tabs[tvSettingsCategory].post { tabs[tvSettingsCategory].requestFocus() }
+            val requested = pendingTvDisplayRow
+            pendingTvDisplayRow = null
+            val target = requested?.let { tag -> groups[tvSettingsCategory].findViewWithTag<View>(tag) }
+                ?: tabs[tvSettingsCategory]
+            target.post { target.requestFocus() }
             return
         }
         col.addView(githubFooter())
@@ -6299,6 +6379,72 @@ class MainActivity : EdgeSwipeBackActivity() {
     }
 
     /** 继续观看：卡片形式（封面 + 片名 + 进度） */
+    private var tvHistoryFilter = TvLibraryFilter.ALL
+    private var tvFavoriteFilter = TvLibraryFilter.ALL
+
+    private fun tvLibraryFilterTabs(
+        filters: List<TvLibraryFilter>,
+        selected: () -> TvLibraryFilter,
+        onSelect: (TvLibraryFilter) -> Unit,
+    ): Pair<LinearLayout, List<TextView>> {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val tabs = mutableListOf<TextView>()
+        fun render() {
+            tabs.forEachIndexed { index, tab ->
+                val active = filters[index] == selected()
+                tab.isSelected = active
+                tab.contentDescription = filters[index].label + if (active) " · 已选" else ""
+                applyFocusStyle(tab, if (active) 0xFF244D46.toInt() else PANEL, tab, focusScale = 1f)
+            }
+        }
+        filters.forEach { f ->
+            val tab = TextView(this).apply {
+                text = f.label
+                gravity = Gravity.CENTER
+                setTextSize(16f)
+                setTextColor(TEXT_COLOR)
+                setPadding(dp(15), dp(8), dp(15), dp(8))
+                isFocusable = true
+                isClickable = true
+                setOnClickListener {
+                    if (selected() != f) {
+                        onSelect(f)
+                        render()
+                    }
+                }
+            }
+            row.addView(tab, LinearLayout.LayoutParams(-2, dp(45)).apply { rightMargin = dp(8) })
+            tabs.add(tab)
+        }
+        render()
+        return row to tabs
+    }
+
+    /** Restore the item by identity, not its old index. The focused tab stays focused on refresh. */
+    private fun restoreTvLibraryFilter(
+        grid: GridView,
+        oldKeys: List<String>,
+        newKeys: List<String>,
+        selectedBefore: Int,
+        firstBefore: Int,
+        hadFocus: Boolean,
+        activeTab: View?,
+    ) {
+        if (newKeys.isEmpty()) {
+            if (hadFocus) activeTab?.requestFocus()
+            grid.isFocusable = false
+            grid.isFocusableInTouchMode = false
+            return
+        }
+        grid.isFocusable = true
+        grid.isFocusableInTouchMode = true
+        val next = tvLibrarySelection(oldKeys, newKeys, if (hadFocus) selectedBefore else firstBefore)
+        if (next >= 0 && (if (hadFocus) grid.selectedItemPosition else grid.firstVisiblePosition) != next) {
+            grid.setSelection(next)
+        }
+        if (hadFocus && !grid.hasFocus()) grid.requestFocus()
+    }
+
     private fun showHistoryCards() {
         if (currentScreen == "history") rememberNavigationGrid()
         var restoreGrid: GridView? = null
@@ -6323,18 +6469,34 @@ class MainActivity : EdgeSwipeBackActivity() {
             }
         }
         currentScreen = "history"
-        val items2 = prefs.history()
+        var allHistory = prefs.history()
+        var items2 = if (isTvDevice) tvFilteredHistory(allHistory, tvHistoryFilter).toMutableList() else allHistory
+        val filterKinds = listOf(TvLibraryFilter.ALL, TvLibraryFilter.CONTINUE, TvLibraryFilter.FINISHED)
+        var tabs = emptyList<TextView>()
+        var refilter: (() -> Unit)? = null
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pagePad(40), dp(20), pagePad(40), dp(16))
         }
         col.addView(topBar())
-        col.addView(titleText(if (isTvDevice) "全部历史 · " + items2.size + " 部" else "全部历史", if (isTvDevice) 24f else 18f))
+        fun historyHeader() = "观看历史 · " + items2.size + " / " + allHistory.size + " 部"
+        val title = titleText(if (isTvDevice) historyHeader() else "全部历史", if (isTvDevice) 24f else 18f)
+        col.addView(title)
+        if (isTvDevice) {
+            val (row, filterTabs) = tvLibraryFilterTabs(filterKinds, { tvHistoryFilter }) {
+                tvHistoryFilter = it
+                refilter?.invoke()
+            }
+            tabs = filterTabs
+            col.addView(hScroll(row))
+        }
+        val empty = hintText("当前筛选暂无观看记录").apply { visibility = View.GONE }
+        if (isTvDevice) col.addView(empty)
 
-        if (items2.isEmpty()) {
+        if (items2.isEmpty() && !isTvDevice) {
             col.addView(hintText("还没有观看记录。播过的片子会出现在这里，方便接着看。"))
         } else {
-            col.addView(hintText("选中即从上次位置继续播放 · 长按可查看详情、加入儿童计时或删除"))
+            col.addView(hintText(if (isTvDevice) "按 OK 继续播放 · 长按管理 · 已看完按最近一集记录判断" else "选中即从上次位置继续播放 · 长按可查看详情、加入儿童计时或删除"))
             val grid = newGrid().apply {
                 numColumns = if (compact) 1 else if (isTvDevice && resources.configuration.screenWidthDp < 720) 2 else 3
                 horizontalSpacing = dp(12)
@@ -6355,10 +6517,18 @@ class MainActivity : EdgeSwipeBackActivity() {
                 }
             }
             restoreGrid = grid
+            fun key(h: HistoryEntry) = tvHistoryIdentity(h)
+            fun activeTab() = tabs.getOrNull(filterKinds.indexOf(tvHistoryFilter))
+            if (isTvDevice) {
+                empty.visibility = if (items2.isEmpty()) View.VISIBLE else View.GONE
+                grid.isFocusable = items2.isNotEmpty()
+                grid.isFocusableInTouchMode = items2.isNotEmpty()
+            }
             grid.adapter = object : BaseAdapter() {
                 override fun getCount() = items2.size
                 override fun getItem(position: Int): Any = items2[position]
-                override fun getItemId(position: Int) = position.toLong()
+                override fun hasStableIds() = isTvDevice
+                override fun getItemId(position: Int) = if (isTvDevice) stableDigest(key(items2[position])).take(15).toLong(16) else position.toLong()
                 override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                     val cell = (convertView as? LinearLayout) ?: if (isTvDevice) tvLibraryCard() else LinearLayout(this@MainActivity).apply {
                         orientation = LinearLayout.HORIZONTAL
@@ -6391,17 +6561,22 @@ class MainActivity : EdgeSwipeBackActivity() {
                     val info = cell.getChildAt(1) as LinearLayout
                     if (isTvDevice) {
                         val title = h.seriesTitle.ifEmpty { historyTitle(h) }
-                        val done = h.durationMs > 0 && h.positionMs >= h.durationMs
-                        val label = if (done) "本集已看完" else if (h.positionMs > 0) "继续看" else "刚开始看"
+                        val done = tvHistoryFinished(h)
+                        val label = when {
+                            done -> "本集已看完"
+                            h.durationMs <= 0 || h.positionMs < 0 -> "进度未知"
+                            h.positionMs > 0 -> "继续看"
+                            else -> "刚开始看"
+                        }
                         val episode = if (h.episodeIndex >= 0) "第 " + (h.episodeIndex + 1) + " 集 · " else ""
                         (info.getChildAt(0) as TextView).text = title
                         (info.getChildAt(1) as TextView).apply {
-                            text = label + " · " + episode + historyProgressLabel(h)
+                            text = label + (if (episode.isNotBlank()) " · " + episode.trimEnd(' ', '·').trim() else "") + if (!done && h.durationMs > 0 && h.positionMs > 0) " · " + historyProgressLabel(h) else ""
                             setTextColor(if (done) BRIGHTER_TEXT else ACCENT)
                         }
                         (info.getChildAt(2) as TextView).text =
                             if (h.durationMs > 0) formatTime(h.positionMs) + " / " + formatTime(h.durationMs)
-                            else "已看 " + formatTime(h.positionMs)
+                            else "已看 " + formatTime(h.positionMs.coerceAtLeast(0))
                         bindTvLibraryProgress(info, h)
                         loadTvLibraryCover(poster, title, h.cover.ifBlank { prefs.cachedArtworkUrl(title) })
                     } else {
@@ -6426,29 +6601,51 @@ class MainActivity : EdgeSwipeBackActivity() {
                     return cell
                 }
             }
-            updateVisibleCover = { url, cover ->
-                if (currentScreen == "history" && grid.isAttachedToWindow) {
-                    val position = items2.indexOfFirst { it.playUrl == url }
-                    if (position >= 0) {
-                        items2[position] = items2[position].copy(cover = cover)
-                        (grid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+            fun refreshFilteredHistory(nextHistory: List<HistoryEntry> = allHistory) {
+                val oldKeys = items2.map(::key)
+                val selected = grid.selectedItemPosition
+                val first = grid.firstVisiblePosition
+                val focused = grid.hasFocus()
+                allHistory = tvLibraryStableRefresh(allHistory, nextHistory, ::key).toMutableList()
+                items2 = tvFilteredHistory(allHistory, tvHistoryFilter).toMutableList()
+                title.text = historyHeader()
+                empty.visibility = if (items2.isEmpty()) View.VISIBLE else View.GONE
+                (grid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                restoreTvLibraryFilter(grid, oldKeys, items2.map(::key), selected, first, focused, activeTab())
+            }
+            if (isTvDevice) {
+                refilter = { refreshFilteredHistory() }
+                updateVisibleCover = { url, cover ->
+                    if (currentScreen == "history" && grid.isAttachedToWindow) {
+                        refreshFilteredHistory(allHistory.map { if (it.playUrl == url) it.copy(cover = cover) else it })
                     }
                 }
-            }
-            refreshHistoryAfterPlayback = {
-                val updated = prefs.history().associateBy { normalizeSeries(historyWorkTitle(it)) }
-                for (i in items2.indices) {
-                    val previous = items2[i]
-                    val key = normalizeSeries(historyWorkTitle(previous))
-                    updated[key]?.let { items2[i] = it }
+                refreshHistoryAfterPlayback = { refreshFilteredHistory(prefs.history()) }
+            } else {
+                updateVisibleCover = { url, cover ->
+                    if (currentScreen == "history" && grid.isAttachedToWindow) {
+                        val position = items2.indexOfFirst { it.playUrl == url }
+                        if (position >= 0) {
+                            items2[position] = items2[position].copy(cover = cover)
+                            (grid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                        }
+                    }
                 }
-                (grid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                refreshHistoryAfterPlayback = {
+                    val updated = prefs.history().associateBy { normalizeSeries(historyWorkTitle(it)) }
+                    for (i in items2.indices) {
+                        val previous = items2[i]
+                        val key = normalizeSeries(historyWorkTitle(previous))
+                        updated[key]?.let { items2[i] = it }
+                    }
+                    (grid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                }
             }
             grid.setOnItemClickListener { _, _, pos, _ ->
                 items2.getOrNull(pos)?.let { playFromHistory(it) }
             }
             grid.setOnItemLongClickListener { _, _, pos, _ ->
-                confirmRemoveHistory(items2[pos])
+                items2.getOrNull(pos)?.let { confirmRemoveHistory(it) }
                 true
             }
             grid.setOnKeyListener { _, code, event ->
@@ -6462,11 +6659,13 @@ class MainActivity : EdgeSwipeBackActivity() {
         }
         setScreen(col)
         restoreGrid?.let { grid ->
-            val restored = trackNavigationGrid(grid) { items2.map { normalizeSeries(historyWorkTitle(it)) } }
+            val restored = trackNavigationGrid(grid) { items2.map { if (isTvDevice) tvHistoryIdentity(it) else normalizeSeries(historyWorkTitle(it)) } }
             if (isTvDevice && !restored) grid.post {
                 if (currentScreen == "history" && grid.isAttachedToWindow) {
-                    grid.requestFocus()
-                    if (grid.selectedItemPosition < 0) grid.setSelection(0)
+                    if (items2.isNotEmpty()) {
+                        grid.requestFocus()
+                        if (grid.selectedItemPosition < 0) grid.setSelection(0)
+                    } else tabs.getOrNull(filterKinds.indexOf(tvHistoryFilter))?.requestFocus()
                 }
             }
         }
@@ -6503,10 +6702,17 @@ class MainActivity : EdgeSwipeBackActivity() {
         currentScreen = "favorites"
         var restoreGrid: GridView? = null
         refreshFavoriteRows = null
-        var list = prefs.favorites()
-        fun pending(f: Favorite) = prefs.pendingEpisodes(f)
+        var allFavorites = prefs.favorites()
+        var knownHistory = if (isTvDevice) prefs.history() else emptyList()
+        fun historyFor(f: Favorite) = knownHistory.firstOrNull { favoriteHistoryMatch(f, it) }
+        fun pending(f: Favorite) = if (isTvDevice) pendingFavoriteEpisodes(f, historyFor(f)) else prefs.pendingEpisodes(f)
+        var list = if (isTvDevice) tvFilteredFavorites(allFavorites, knownHistory, tvFavoriteFilter).toMutableList() else allFavorites
+        val filterKinds = listOf(TvLibraryFilter.ALL, TvLibraryFilter.UPDATED, TvLibraryFilter.UNFINISHED, TvLibraryFilter.FINISHED)
+        var tabs = emptyList<TextView>()
+        var refilter: (() -> Unit)? = null
         fun countTitle(): String {
-            val updates = list.count { pending(it) > 0 }
+            val updates = (if (isTvDevice) allFavorites else list).count { pending(it) > 0 }
+            if (isTvDevice) return "收藏 · " + list.size + " / " + allFavorites.size + " 部" + if (updates > 0) "（" + updates + " 部有新集）" else ""
             return if (updates > 0) "收藏 · ${list.size} 部（$updates 部有新集）" else "收藏 · ${list.size} 部"
         }
         val col = LinearLayout(this).apply {
@@ -6518,21 +6724,37 @@ class MainActivity : EdgeSwipeBackActivity() {
         val countLabel = titleText(countTitle(), if (isTvDevice) 24f else 18f)
         bar.addView(countLabel)
         bar.addView(button("返回推荐") { showRecommend() })
-        if (list.isNotEmpty()) {
+        if ((if (isTvDevice) allFavorites else list).isNotEmpty()) {
             bar.addView(button("检查更新") { checkFavoritesUpdate(force = true) })
         }
         col.addView(hScroll(bar))
+        if (isTvDevice) {
+            val (row, filterTabs) = tvLibraryFilterTabs(filterKinds, { tvFavoriteFilter }) {
+                tvFavoriteFilter = it
+                refilter?.invoke()
+            }
+            tabs = filterTabs
+            col.addView(hScroll(row))
+        }
+        val empty = hintText("当前筛选暂无收藏").apply { visibility = View.GONE }
+        if (isTvDevice) col.addView(empty)
 
-        if (list.isEmpty()) {
+        if (list.isEmpty() && !isTvDevice) {
             col.addView(hintText("还没有收藏的节目。进详情页点「加入收藏」，有新集时这里会提示。"))
         } else {
-            col.addView(hintText("选中进入详情；长按可取消收藏"))
+            col.addView(hintText(if (isTvDevice) "按 OK 查看详情 · 长按管理 · 已看完按当前最后一集记录判断" else "选中进入详情；长按可取消收藏"))
             val grid = newGrid().apply {
                 numColumns = if (compact) 1 else if (isTvDevice && resources.configuration.screenWidthDp < 720) 2 else 3
                 horizontalSpacing = dp(12)
                 verticalSpacing = dp(12)
             }
             restoreGrid = grid
+            fun activeTab() = tabs.getOrNull(filterKinds.indexOf(tvFavoriteFilter))
+            if (isTvDevice) {
+                empty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                grid.isFocusable = list.isNotEmpty()
+                grid.isFocusableInTouchMode = list.isNotEmpty()
+            }
             grid.adapter = object : BaseAdapter() {
                 override fun getCount() = list.size
                 override fun getItem(position: Int): Any = list[position]
@@ -6576,12 +6798,15 @@ class MainActivity : EdgeSwipeBackActivity() {
                     val status = info.getChildAt(1) as TextView
                     val awaiting = pending(f)
                     if (isTvDevice) {
-                        val h = prefs.history().firstOrNull { favoriteHistoryMatch(f, it) }
-                        val done = h != null && h.durationMs > 0 && h.positionMs >= h.durationMs
+                        val h = historyFor(f)
+                        val done = tvFavoriteFinished(f, h)
+                        val episodeDone = h != null && tvHistoryFinished(h)
                         val episode = h?.episodeIndex?.takeIf { it >= 0 }?.let { "第 " + (it + 1) + " 集" }
                         status.text = when {
                             awaiting > 0 -> "有更新 · 待看 $awaiting 集"
-                            done -> "本集已看完" + (episode?.let { " · $it" } ?: "")
+                            done -> "已看完"
+                            episodeDone -> "本集已看完" + (episode?.let { " · $it" } ?: "")
+                            h != null && (h.durationMs <= 0 || h.positionMs < 0) -> "进度未知" + (episode?.let { " · $it" } ?: "")
                             h != null && h.positionMs > 0 -> "继续看" + (episode?.let { " · $it" } ?: "")
                             f.episodeCount > 0 -> "暂无更新 · 共 " + f.episodeCount + " 集"
                             else -> "集数未知"
@@ -6646,14 +6871,31 @@ class MainActivity : EdgeSwipeBackActivity() {
                     }.setNegativeButton("关闭", null).show()
                 true
             }
+            fun refreshFilteredFavorites(fresh: List<Favorite> = allFavorites) {
+                val oldKeys = list.map(::favoriteIdentity)
+                val selected = grid.selectedItemPosition
+                val first = grid.firstVisiblePosition
+                val focused = grid.hasFocus()
+                allFavorites = tvLibraryStableRefresh(allFavorites, fresh, ::favoriteIdentity).toMutableList()
+                knownHistory = prefs.history()
+                list = tvFilteredFavorites(allFavorites, knownHistory, tvFavoriteFilter).toMutableList()
+                countLabel.text = countTitle()
+                empty.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
+                (grid.adapter as? BaseAdapter)?.notifyDataSetChanged()
+                restoreTvLibraryFilter(grid, oldKeys, list.map(::favoriteIdentity), selected, first, focused, activeTab())
+            }
+            if (isTvDevice) refilter = { refreshFilteredFavorites() }
             refreshFavoriteRows = {
                 if (currentScreen == "favorites" && grid.isAttachedToWindow) {
+                    if (isTvDevice) refreshFilteredFavorites(prefs.favorites())
+                    else {
                     val selected = list.getOrNull(grid.selectedItemPosition)?.let(::favoriteIdentity)
                     list = prefs.favorites()
                     countLabel.text = countTitle()
                     (grid.adapter as? BaseAdapter)?.notifyDataSetChanged()
                     val next = list.indexOfFirst { favoriteIdentity(it) == selected }
                     if (next >= 0 && grid.hasFocus()) grid.setSelection(next)
+                    }
                 }
             }
             col.addView(
@@ -6662,7 +6904,12 @@ class MainActivity : EdgeSwipeBackActivity() {
             )
         }
         setScreen(col)
-        restoreGrid?.let { grid -> trackNavigationGrid(grid) { list.map(::favoriteIdentity) } }
+        restoreGrid?.let { grid ->
+            trackNavigationGrid(grid) { list.map(::favoriteIdentity) }
+            if (isTvDevice && list.isEmpty()) tabs.getOrNull(filterKinds.indexOf(tvFavoriteFilter))?.post {
+                tabs.getOrNull(filterKinds.indexOf(tvFavoriteFilter))?.requestFocus()
+            }
+        }
         col.post { col.findFocus() ?: col.requestFocus() }
     }
 
@@ -8804,10 +9051,43 @@ class MainActivity : EdgeSwipeBackActivity() {
                 homeReadyStartedAt = null
             }
         }
-        val screenContent = if (fixedTvNav != null) LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(fixedTvNav, LinearLayout.LayoutParams(-1, -2))
-            addView(rv, LinearLayout.LayoutParams(-1, 0, 1f))
+        val screenContent = if (fixedTvNav != null) FrameLayout(this).apply {
+            val shell = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(fixedTvNav, LinearLayout.LayoutParams(-1, -2))
+                addView(rv, LinearLayout.LayoutParams(-1, 0, 1f))
+            }
+            addView(shell, FrameLayout.LayoutParams(-1, -1))
+            val panel = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(17), dp(9), dp(17), dp(9))
+                background = GradientDrawable().apply {
+                    setColor(0xF21C322E.toInt())
+                    cornerRadius = dp(12).toFloat()
+                    setStroke(dp(1), 0xFF52736A.toInt())
+                }
+                isFocusable = false
+                isClickable = false
+                visibility = View.GONE
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            }
+            val title = TextView(this@MainActivity).apply {
+                setTextSize(22f); setTypeface(null, Typeface.BOLD); setTextColor(0xFFF4F0E5.toInt())
+                maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            val meta = TextView(this@MainActivity).apply {
+                setTextSize(15f); setTextColor(0xFFA5E3D0.toInt())
+                maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            val summary = TextView(this@MainActivity).apply {
+                setTextSize(15f); setTextColor(0xFFD8E5DB.toInt()); maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            panel.addView(title); panel.addView(meta); panel.addView(summary)
+            val side = dp(tvHomeLayout().sideDp)
+            addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply { setMargins(side, 0, side, dp(10)) })
+            tvHomePreviewOwner = null
+            tvHomePreview = HomePreviewViews(panel, title, meta, summary)
         } else rv
         setScreen(screenContent, focusFirst = restorePosition <= 0 && restoreOffset == 0 && !(isTvDevice && restoreTitlePosition > 0))
         if ((restorePosition >= 0 && (restorePosition > 0 || restoreOffset != 0)) || (isTvDevice && restoreTitlePosition > 0)) {
@@ -9204,6 +9484,45 @@ class MainActivity : EdgeSwipeBackActivity() {
      * 就等于全部内容高度，于是所有行都会被当成「屏内」一次性布局，复用失效 ——
      * 30 条看不出问题，滑到两三百条内存和帧率就线性变差。
      */
+    private fun hideTvHomePreview(owner: View) {
+        if (tvHomePreviewOwner !== owner) return
+        tvHomePreviewOwner = null
+        tvHomePreview?.panel?.visibility = View.GONE
+    }
+
+    private fun showTvHomePreview(owner: View, item: DoubanItem) {
+        if (!isTvDevice || currentScreen != "recommend" || !owner.hasFocus()) return
+        val views = tvHomePreview ?: return
+        val preview = tvRecommendationPreview(item, mediaType)
+        tvHomePreviewOwner = owner
+        views.title.text = preview.title
+        views.meta.text = preview.meta
+        views.meta.visibility = if (preview.meta.isBlank()) View.GONE else View.VISIBLE
+        views.summary.text = preview.summary
+        views.summary.visibility = if (preview.summary.isBlank()) View.GONE else View.VISIBLE
+        owner.contentDescription = listOf(preview.title, preview.meta, preview.summary).filter { it.isNotBlank() }.joinToString("，")
+        views.panel.visibility = View.VISIBLE
+        fun place() {
+            if (tvHomePreviewOwner !== owner || !owner.isAttachedToWindow || views.panel.parent == null) return
+            val pos = IntArray(2); val rootPos = IntArray(2)
+            owner.getLocationOnScreen(pos); root.getLocationOnScreen(rootPos)
+            val lower = pos[1] - rootPos[1] + owner.height / 2 > root.height / 2
+            val lp = views.panel.layoutParams as FrameLayout.LayoutParams
+            val gravity = if (lower) Gravity.TOP else Gravity.BOTTOM
+            val side = dp(tvHomeLayout().sideDp)
+            val top = if (lower) dp(68) else 0
+            val bottom = if (lower) 0 else dp(10)
+            if (lp.gravity != gravity || lp.topMargin != top || lp.bottomMargin != bottom || lp.leftMargin != side) {
+                lp.gravity = gravity
+                lp.setMargins(side, top, side, bottom)
+                views.panel.layoutParams = lp
+            }
+        }
+        place()
+        // Return-focus restoration may occur before layout; use the eventual card position.
+        owner.post { place() }
+    }
+
     private inner class HomeFeedAdapter(private val header: View) :
         androidx.recyclerview.widget.RecyclerView.Adapter<HomeFeedAdapter.Holder>() {
 
@@ -9263,7 +9582,8 @@ class MainActivity : EdgeSwipeBackActivity() {
                             homeFocusedTitle = (cell.getChildAt(1) as? TextView)?.text?.toString()
                             homeFocusedWorkKey = cell.tag as? String
                             cell.requestRectangleOnScreen(android.graphics.Rect(-dp(8), -dp(8), cell.width + dp(8), cell.height + dp(8)))
-                        }
+                            tvHomePreviewItems[cell]?.let { showTvHomePreview(cell, it) }
+                        } else hideTvHomePreview(cell)
                     }, focusScale = 1.02f)
                     cell.setOnKeyListener { _, code, event ->
                         val position = (cell.layoutParams as? RecyclerView.LayoutParams)?.viewAdapterPosition ?: -1
@@ -9288,6 +9608,10 @@ class MainActivity : EdgeSwipeBackActivity() {
 
         override fun onViewRecycled(holder: Holder) {
             if (holder.itemViewType == TYPE_CELL) {
+                if (isTvDevice) {
+                    hideTvHomePreview(holder.itemView)
+                    tvHomePreviewItems.remove(holder.itemView)
+                }
                 val image = (holder.itemView as? LinearLayout)?.getChildAt(0) as? ImageView
                 if (image != null) posterSubscriptions.remove(image)?.set(false)
             }
@@ -9296,8 +9620,15 @@ class MainActivity : EdgeSwipeBackActivity() {
 
         override fun onBindViewHolder(holder: Holder, position: Int) {
             if (position == 0) return
-            holder.itemView.tag = recommendItems.getOrNull(position - 1)?.let { if (isTvDevice) tvHomeWorkKey(mediaType, it) else it.title }
+            val item = recommendItems.getOrNull(position - 1)
+            holder.itemView.tag = item?.let { if (isTvDevice) tvHomeWorkKey(mediaType, it) else it.title }
             bindRecommendCell(holder.itemView as LinearLayout, position - 1)
+            if (isTvDevice && item != null) {
+                tvHomePreviewItems[holder.itemView] = item
+                val preview = tvRecommendationPreview(item, mediaType)
+                holder.itemView.contentDescription = listOf(preview.title, preview.meta, preview.summary).filter { it.isNotBlank() }.joinToString("，")
+                if (holder.itemView.hasFocus()) showTvHomePreview(holder.itemView, item)
+            }
         }
     }
 

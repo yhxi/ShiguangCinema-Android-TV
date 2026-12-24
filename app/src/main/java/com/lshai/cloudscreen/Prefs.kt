@@ -42,6 +42,15 @@ class Prefs(ctx: Context) {
     var smoothUi: Boolean
         get() = sp.getBoolean("smooth_ui", false)
         set(value) { sp.edit().putBoolean("smooth_ui", value).apply() }
+    var tvDisplayFont: Int
+        get() = sp.getInt("tv_display_font", 0).coerceIn(-1, 1)
+        set(value) { sp.edit().putInt("tv_display_font", value.coerceIn(-1, 1)).apply() }
+    var tvPosterDensity: Int
+        get() = sp.getInt("tv_poster_density", 0).coerceIn(-1, 1)
+        set(value) { sp.edit().putInt("tv_poster_density", value.coerceIn(-1, 1)).apply() }
+    var tvSafeGutter: Int
+        get() = sp.getInt("tv_safe_gutter", 0).coerceIn(0, 2)
+        set(value) { sp.edit().putInt("tv_safe_gutter", value.coerceIn(0, 2)).apply() }
     var uiStatsEnabled: Boolean
         get() = sp.getBoolean("ui_stats_enabled", false)
         set(value) { sp.edit().putBoolean("ui_stats_enabled", value).apply() }
@@ -912,7 +921,8 @@ class Prefs(ctx: Context) {
             arr.put(
                 JSONObject().put("title", d.title)
                     .put("cover", d.cover)
-                    .put("rating", d.rating).put("id", d.subjectId),
+                    .put("rating", d.rating).put("id", d.subjectId)
+                    .put("year", d.year).put("mediaKind", d.mediaKind).put("summary", d.summary),
             )
         }
         sp.edit()
@@ -937,7 +947,9 @@ class Prefs(ctx: Context) {
                 val d = arr.optJSONObject(i) ?: continue
                 val title = d.optString("title", "")
                 if (title.isEmpty()) continue
-                list.add(DoubanItem(title, d.optString("cover", ""), d.optString("rating", ""), d.optString("id", "")))
+                list.add(DoubanItem(title, d.optString("cover", ""), d.optString("rating", ""), d.optString("id", ""),
+                    recommendationText(d.optString("year", ""), 16), recommendationText(d.optString("mediaKind", ""), 44),
+                    recommendationText(d.optString("summary", ""), 210)))
             }
             val type = o.optString("type", wantedType)
             if (legacy && type in listOf("tv", "movie", "show") && list.isNotEmpty()) {
