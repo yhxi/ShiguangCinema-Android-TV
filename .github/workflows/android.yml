@@ -40,7 +40,7 @@ jobs:
           sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
       - name: Run unit tests and build unsigned release
         run: |
-          bash gradlew --no-daemon --no-configuration-cache testReleaseUnitTest assembleRelease
+          bash gradlew --no-daemon --no-configuration-cache testDebugUnitTest assembleRelease
           python3 tools/tv-dpad-smoke.py --self-test
           python3 tools/tv-perf.py --self-test
       - name: Sign only for an explicitly authorized publication
