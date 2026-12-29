@@ -348,6 +348,10 @@
 - TV 快进/快退合并按地址及集数双重隔离，扩展重复播放、快速换集、弱网恢复的离线压力回归及遥控器重复导航验收。
 - 本版不增加低性能电视模式，不修改直播；手机端原有交互、儿童时长及乘法家长验证不变。实际电视流畅性、字幕效果和网络恢复待实机验证。
 
+### v1.5.19
+
+- GitHub Actions cloud build, automated tests, existing certificate signing and release publishing; no application functionality changes. Device acceptance pending.
+
 ### v1.5.18
 
 - Android 手机首页保留两张最近观看海报，压缩版头、按钮和卡片留白，推荐区更早可见；触控尺寸适配系统字体。
