@@ -8,3 +8,6 @@
 
 ## 正式签名配置（仅经用户明确授权）
 旧版使用本地私有 keystore。不得更换密钥或上传源码/日志/普通变量。若用户明确允许在 GitHub Actions 私密 Secrets 中保存原密钥，则在仓库设置 Actions Secrets 配置 ANDROID_KEYSTORE_B64（原密钥库文件的 Base64）、ANDROID_STORE_PASSWORD、ANDROID_KEY_ALIAS、ANDROID_KEY_PASSWORD。只在明确发布时读取；不公开显示。原正式 v1.5.18 APK 的签名证书 SHA-256 为 `4855508fbe1725b12b821b2dfdd84e1ef42e2f294d19e747e70353aa069f3ab5`。缺少 Secrets 或不匹配均失败，不创建 Release。本地签名仍可作为备用。
+
+
+Signing rehearsal: leave publish disabled and select sign_verify to verify the original APK certificate and upload only a CI-labeled signed artifact. No tag/release/version change occurs.

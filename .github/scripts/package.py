@@ -4,7 +4,8 @@ src = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
 version = re.search(r'versionName\s*=\s*"(\d+\.\d+\.\d+)"', src).group(1)
 code = re.search(r'versionCode\s*=\s*(\d+)', src).group(1)
 publish = os.environ["PUBLISH"].lower() == "true"
-apk = (pathlib.Path(os.environ["RUNNER_TEMP"]) / "signed.apk" if publish else
+signed = publish or os.environ.get("SIGN_VERIFY", "").lower() == "true"
+apk = (pathlib.Path(os.environ["RUNNER_TEMP"]) / "signed.apk" if signed else
        pathlib.Path("app/build/outputs/apk/release/app-release-unsigned.apk"))
 assert apk.is_file() and apk.stat().st_size > 0
 aapt = pathlib.Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0/aapt"
@@ -13,7 +14,7 @@ package = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName=
 assert package == ("com.lshai.cloudscreen", code, version), f"Unexpected package identity/version {package}"
 out = pathlib.Path("ci-output")
 out.mkdir()
-name = f"ShiguangCinema-Android-TV-v{version}.apk" if publish else f"UNSIGNED-CI-ONLY-ShiguangCinema-Android-TV-v{version}.apk"
+name = f"ShiguangCinema-Android-TV-v{version}.apk" if publish else f"{'SIGNED' if signed else 'UNSIGNED'}-CI-ONLY-ShiguangCinema-Android-TV-v{version}.apk"
 dest = out / name
 shutil.copyfile(apk, dest)
 digest = hashlib.sha256(dest.read_bytes()).hexdigest()

@@ -6,6 +6,10 @@ on:
         description: "Publish a new signed GitHub Release after checks"
         type: boolean
         default: false
+      sign_verify:
+        description: 'Verify existing signing certificate without publishing'
+        type: boolean
+        default: false
       notes:
         description: "Release notes (optional)"
         type: string
@@ -43,8 +47,8 @@ jobs:
           bash gradlew --no-daemon --no-configuration-cache testDebugUnitTest assembleRelease
           python3 tools/tv-dpad-smoke.py --self-test
           python3 tools/tv-perf.py --self-test
-      - name: Sign only for an explicitly authorized publication
-        if: inputs.publish
+      - name: Sign for explicit verification or publication
+        if: inputs.publish || inputs.sign_verify
         env:
           ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
@@ -74,12 +78,13 @@ jobs:
       - name: Verify package identity and prepare artifact
         id: package
         env:
+          SIGN_VERIFY: ${{ inputs.sign_verify }}
           PUBLISH: ${{ inputs.publish }}
         run: |
           python3 .github/scripts/package.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ inputs.publish && 'android-release' || 'android-unsigned-ci-only' }}
+          name: ${{ inputs.publish && 'android-release' || inputs.sign_verify && 'android-signed-ci-only' || 'android-unsigned-ci-only' }}
           path: ci-output/
           if-no-files-found: error
           retention-days: 7
